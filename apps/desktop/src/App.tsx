@@ -1,4 +1,11 @@
-import { useCallback, useEffect, useId, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+} from "react";
 import {
   LayoutDashboard,
   Monitor,
@@ -7,7 +14,6 @@ import {
   Activity,
   MousePointer2,
   Keyboard,
-  Clipboard,
   ShieldCheck,
   Plus,
   Pause,
@@ -23,15 +29,22 @@ import {
   EyeOff,
   Eye,
   Laptop,
-  CircleHelp,
   Unplug,
-  ChevronRight,
   Download,
   Copy,
+  ArrowRight,
+  CircleAlert,
+  Radio,
 } from "lucide-react";
 import { open } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { call, native } from "./api";
+import {
+  appearances,
+  readAppearance,
+  saveAppearance,
+  type Appearance,
+} from "./appearance";
 import type {
   Snapshot,
   Peer,
@@ -50,6 +63,13 @@ const nav = [
   ["preferences", "Preferences", Settings2],
   ["diagnostics", "Diagnostics", Activity],
 ] as const;
+const pageTitles: Record<Page, string> = {
+  workspace: "Workspace",
+  computers: "Computers",
+  transfers: "File transfers",
+  preferences: "Preferences",
+  diagnostics: "Diagnostics",
+};
 const bytes = (n: number) =>
   n < 1024
     ? `${n} B`
@@ -127,13 +147,19 @@ function Toggle({
 export default function App() {
   const [data, setData] = useState<Snapshot | null>(null),
     [page, setPage] = useState<Page>("workspace");
+  const [appearance, setAppearance] = useState(readAppearance);
+  const [changingSharing, setChangingSharing] = useState(false);
+  const heading = useRef<HTMLHeadingElement>(null);
   const [failure, setFailure] = useState(""),
     [toast, setToast] = useState(""),
     [pair, setPair] = useState<Peer | null>(null),
     [add, setAdd] = useState(false),
     [address, setAddress] = useState("");
   const [matched, setMatched] = useState(false),
-    [connecting, setConnecting] = useState(false),
+    [connecting, setConnecting] = useState<string | null>(null),
+    [connectError, setConnectError] = useState(""),
+    [pairError, setPairError] = useState(""),
+    [approving, setApproving] = useState(false),
     [filePeer, setFilePeer] = useState(""),
     [permissionPeer, setPermissionPeer] = useState<Peer | null>(null),
     [dropPaths, setDropPaths] = useState<string[]>([]);
@@ -141,6 +167,19 @@ export default function App() {
     undefined,
   );
   const snapshotRequest = useRef(0);
+  const navigate = (next: Page) => {
+    if (page === next) return;
+    window.scrollTo(0, 0);
+    setPage(next);
+  };
+  useEffect(() => {
+    heading.current?.focus({ preventScroll: true });
+  }, [page]);
+  const openAdd = () => {
+    setAddress("");
+    setConnectError("");
+    setAdd(true);
+  };
   const refresh = useCallback(async () => {
     const request = ++snapshotRequest.current;
     try {
@@ -198,33 +237,95 @@ export default function App() {
       void promise.then((unlisten) => unlisten());
     };
   }, []);
-  const change = async (patch: Partial<Settings>) => {
+  const change = async (
+    patch: Partial<Settings>,
+    message = "Preferences saved",
+  ) => {
     if (data)
       await run(
         () =>
           call("update_settings", { settings: { ...data.settings, ...patch } }),
-        "Preferences saved",
+        message,
       );
   };
-  const beginPair = async (p: Peer) => {
-    if (p.public_key) {
-      setPair(p);
-      setMatched(false);
+  const showPair = (peer: Peer) => {
+    setMatched(false);
+    setPairError("");
+    setPair(peer);
+  };
+  const beginPair = async (peer: Peer) => {
+    if (peer.public_key && peer.safety_code) {
+      showPair(peer);
       return;
     }
-    setConnecting(true);
+    setConnecting(peer.device.id);
     try {
-      await call("connect_address", { address: p.address });
-    } catch (e) {
-      if (!String(e).includes("Pairing pending")) notify(String(e));
+      try {
+        await call("connect_address", { address: peer.address });
+      } catch (e) {
+        if (!String(e).includes("Pairing pending")) {
+          notify(String(e));
+          return;
+        }
+      }
+      const next = await refresh();
+      const actual = next?.peers.find((p) => p.device.id === peer.device.id);
+      if (actual?.public_key && actual.safety_code) showPair(actual);
+      else
+        notify(
+          "The safety code is unavailable. Check the other computer and try again.",
+        );
+    } finally {
+      setConnecting(null);
     }
-    const next = await refresh();
-    const actual = next?.peers.find((peer) => peer.device.id === p.device.id);
-    if (actual?.public_key) {
-      setPair(actual);
-      setMatched(false);
+  };
+  const connectManually = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const endpoint = address.trim();
+    if (!endpoint || connecting) return;
+    setConnectError("");
+    setConnecting("manual");
+    try {
+      let pending = false;
+      try {
+        await call("connect_address", { address: endpoint });
+      } catch (e) {
+        if (!String(e).includes("Pairing pending")) {
+          setConnectError(String(e));
+          return;
+        }
+        pending = true;
+      }
+      const next = await refresh();
+      const peer = next?.peers.find((p) => p.address === endpoint);
+      setAdd(false);
+      navigate("computers");
+      if (
+        pending &&
+        peer &&
+        !peer.trusted &&
+        peer.public_key &&
+        peer.safety_code
+      )
+        showPair(peer);
+      else if (pending)
+        notify(
+          "Continue pairing in Computers. Both computers need to approve.",
+        );
+      else notify("Connection requested");
+    } finally {
+      setConnecting(null);
     }
-    setConnecting(false);
+  };
+  const toggleSharing = async () => {
+    if (!data || changingSharing) return;
+    const paused = !data.settings.paused;
+    setChangingSharing(true);
+    try {
+      await change({ paused }, paused ? "Sharing paused" : "Sharing resumed");
+    } finally {
+      setChangingSharing(false);
+    }
   };
   const sendFiles = async (paths?: string[]) => {
     if (!filePeer) {
@@ -255,17 +356,19 @@ export default function App() {
   };
   if (!data)
     return (
-      <div className="startup">
+      <main className="startup">
         <Mark />
         <h1>The Hopping Cursor</h1>
-        <p>{failure || "Starting your local workspace…"}</p>
+        <p role={failure ? "alert" : "status"}>
+          {failure || "Starting your local workspace…"}
+        </p>
         {failure && <button onClick={() => void refresh()}>Check again</button>}
         {native && (
           <button onClick={() => void call("quit_app")}>
             Quit application
           </button>
         )}
-      </div>
+      </main>
     );
   const connected = data.peers.filter((p) => p.connected),
     active =
@@ -273,6 +376,8 @@ export default function App() {
         ? data.local.name
         : data.peers.find((p) => p.device.id === data.active_device)?.device
             .name || "Remote computer";
+  const paired = data.peers.filter((p) => p.trusted);
+  const nearby = data.peers.filter((p) => !p.trusted);
   const pending = data.transfers.filter((t) => t.state === "offered");
   const inputPeers = connected.filter(
     (p) => data.peer_permissions[p.device.id]?.input,
@@ -327,42 +432,25 @@ export default function App() {
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <a
+        <button
           className="brand"
-          href="#workspace"
-          onClick={() => setPage("workspace")}
+          onClick={() => navigate("workspace")}
           aria-label="The Hopping Cursor workspace"
         >
           <Mark />
-          <span>
-            The Hopping
-            <br />
-            <b>Cursor</b>
-          </span>
-        </a>
-        <div className="workspace-label">
-          <span className="workspace-avatar">
-            <Monitor size={17} />
-          </span>
-          <div>
-            <strong>My desk</strong>
-            <small>Local workspace</small>
-          </div>
-          <LockKeyhole size={14} />
-        </div>
+          <span>The Hopping Cursor</span>
+        </button>
         <nav aria-label="Main navigation">
           {nav.map(([id, label, Icon]) => (
             <button
               aria-label={label}
               key={id}
               className={page === id ? "selected" : ""}
-              onClick={() => setPage(id)}
+              aria-current={page === id ? "page" : undefined}
+              onClick={() => navigate(id)}
             >
               <Icon size={19} />
               <span>{label}</span>
-              {id === "computers" && data.peers.length > 0 && (
-                <small>{data.peers.length + 1}</small>
-              )}
               {id === "transfers" && pending.length > 0 && (
                 <small className="attention-count">{pending.length}</small>
               )}
@@ -370,18 +458,6 @@ export default function App() {
           ))}
         </nav>
         <div className="sidebar-bottom">
-          <div className="network-note">
-            <ShieldCheck size={19} />
-            <div>
-              <strong>Just your local network</strong>
-              <p>Encrypted between paired computers.</p>
-            </div>
-          </div>
-          <button className="help-link" onClick={() => setPage("diagnostics")}>
-            <CircleHelp size={16} />
-            Connection help
-            <ChevronRight size={14} />
-          </button>
           {native && (
             <button
               className="help-link"
@@ -391,7 +467,7 @@ export default function App() {
             </button>
           )}
           <div className="version">
-            The Hopping Cursor <span>v{data.version}</span>
+            <span>v{data.version}</span>
           </div>
         </div>
       </aside>
@@ -406,7 +482,7 @@ export default function App() {
           </div>
         )}
         <header className="topbar">
-          <span>
+          <span role="status" className="connection-status">
             <span
               className={`status-dot ${readiness !== "Workspace ready" ? "amber" : ""}`}
             />
@@ -414,35 +490,15 @@ export default function App() {
           </span>
           <span className="local-label">
             <OsIcon os={data.local.platform} />
-            {data.local.name}
-            <Badge>This computer</Badge>
+            <span title="This computer">{data.local.name}</span>
           </span>
         </header>
         <div className="page-content">
           <div className="page-heading">
             <div>
-              <h1>
-                {page === "workspace"
-                  ? "Your desk, connected."
-                  : page === "computers"
-                    ? "Your computers"
-                    : page === "transfers"
-                      ? "Move files across your desk"
-                      : page === "preferences"
-                        ? "Make it feel like your desk"
-                        : "Connection diagnostics"}
+              <h1 tabIndex={-1} ref={heading}>
+                {pageTitles[page]}
               </h1>
-              <p>
-                {page === "workspace"
-                  ? "Use either mouse. Your keyboards follow the shared cursor."
-                  : page === "computers"
-                    ? "Discover, pair, and manage the computers on your local network."
-                    : page === "transfers"
-                      ? "Direct transfers, with permission and progress at both ends."
-                      : page === "preferences"
-                        ? "Choose what follows you from one computer to the next."
-                        : "Understand your connection without recording what you type."}
-              </p>
             </div>
             <div className="heading-actions">
               <button
@@ -460,7 +516,8 @@ export default function App() {
               </button>
               <button
                 className={`button ${data.settings.paused ? "primary" : "secondary"}`}
-                onClick={() => void change({ paused: !data.settings.paused })}
+                disabled={changingSharing}
+                onClick={() => void toggleSharing()}
               >
                 {data.settings.paused ? (
                   <Play size={16} />
@@ -482,7 +539,7 @@ export default function App() {
               A paired computer sent a screen arrangement.
               <button
                 className="text-button"
-                onClick={() => setPage("workspace")}
+                onClick={() => navigate("workspace")}
               >
                 Review arrangement
               </button>
@@ -538,51 +595,46 @@ export default function App() {
                 </button>
               </div>
             )}
-          {page === "workspace" && (
-            <>
-              <div className="workspace-summary">
+          <div hidden={page !== "workspace"}>
+            <div className="workspace-summary">
+              <div>
+                <span className="summary-icon">
+                  <MousePointer2 size={18} />
+                </span>
                 <div>
-                  <span className="summary-icon">
-                    <MousePointer2 size={21} />
-                  </span>
-                  <div>
-                    <small>Input is on</small>
-                    <strong>{active}</strong>
-                  </div>
-                  <Badge
-                    tone={
-                      readiness !== "Workspace ready" ? "warning" : "success"
-                    }
-                  >
-                    {readiness === "Workspace ready" ? "Ready" : readiness}
-                  </Badge>
-                </div>
-                <div>
-                  <span className="summary-icon">
-                    <Monitor size={21} />
-                  </span>
-                  <div>
-                    <small>Paired and connected</small>
-                    <strong>
-                      {connected.length} computer
-                      {connected.length === 1 ? "" : "s"}
-                    </strong>
-                  </div>
-                </div>
-                <div>
-                  <span className="summary-icon">
-                    <ShieldCheck size={21} />
-                  </span>
-                  <div>
-                    <small>Connection privacy</small>
-                    <strong>Encrypted over LAN</strong>
-                  </div>
+                  <small>Input is on</small>
+                  <strong>{active}</strong>
                 </div>
               </div>
-              {readiness !== "Workspace ready" && (
-                <div className="notice" role="status">
+              <button
+                className="summary-computers"
+                onClick={() => navigate("computers")}
+              >
+                <span className="summary-icon">
+                  <Monitor size={18} />
+                </span>
+                <div>
+                  <small>Computers connected</small>
+                  <strong>
+                    {connected.length} of {paired.length} paired
+                  </strong>
+                </div>
+                <ArrowRight size={15} />
+              </button>
+            </div>
+            {readiness !== "Workspace ready" &&
+              !(
+                native &&
+                (!data.session_available ||
+                  !data.permissions.capture ||
+                  !data.permissions.injection ||
+                  data.capture_ready === false)
+              ) && (
+                <div
+                  className={`notice ${connected.length === 0 && paired.length === 0 && !data.settings.paused ? "setup-notice" : ""}`}
+                >
+                  <CircleAlert size={18} />
                   <div>
-                    <strong>{readiness}</strong>
                     <p>
                       {data.settings.paused
                         ? "Choose Resume when you want to share input again."
@@ -592,229 +644,207 @@ export default function App() {
                               !data.permissions.injection
                             ? "Grant input permissions on this computer and retry."
                             : data.capture_ready === false
-                              ? "Retry input capture using the button above."
+                              ? "Open Diagnostics to check input capture."
                               : data.displays_ready === false
-                                ? "Reconnect a display. Sharing resumes when the OS reports a usable screen. Your saved arrangement is preserved."
-                                : data.settings.cursor_locked
-                                  ? "Turn off Lock cursor to the current screen in Preferences to enable edge handoffs."
-                                  : data.settings.game_mode
-                                    ? "Turn off Game mode in Preferences to enable edge handoffs."
-                                    : connected.length === 0
-                                      ? "Open the app on both computers, then connect in Computers. Paired computers reconnect automatically."
-                                      : inputPeers.length === 0
-                                        ? "Allow input sharing for your paired computer in Computers."
-                                        : !hasSharedEdge
-                                          ? "Place the screens so their edges touch, save the arrangement, and review it on the other computer."
-                                          : "Check the status above before moving your cursor to the other computer."}
+                                ? "Reconnect a display. Sharing resumes when the OS reports a usable screen."
+                                : connected.length === 0
+                                  ? paired.length
+                                    ? "Paired computers reconnect automatically when both apps are open. You can also reconnect by hand."
+                                    : "Open The Hopping Cursor on another computer on the same local network to pair it."
+                                  : inputPeers.length === 0
+                                    ? "Allow input sharing for a connected computer to use its displays."
+                                    : data.settings.cursor_locked
+                                      ? "Turn off Lock cursor to the current screen in Preferences to enable edge handoffs."
+                                      : data.settings.game_mode
+                                        ? "Turn off Game mode in Preferences to enable edge handoffs."
+                                        : "Move the screens so their edges touch, then save the arrangement."}
                     </p>
                   </div>
-                  {(connected.length === 0 || inputPeers.length === 0) && (
-                    <button
-                      className="button secondary"
-                      onClick={() => setPage("computers")}
-                    >
-                      Open Computers
-                    </button>
-                  )}
+                  {!data.settings.paused &&
+                    data.session_available &&
+                    data.permissions.capture &&
+                    data.permissions.injection &&
+                    data.capture_ready !== false &&
+                    data.displays_ready !== false &&
+                    (connected.length === 0 || inputPeers.length === 0 ? (
+                      <button
+                        className={`button ${paired.length ? "secondary" : "primary"}`}
+                        onClick={() => navigate("computers")}
+                      >
+                        {connected.length === 0 && paired.length === 0
+                          ? "Find a computer"
+                          : "Open Computers"}
+                      </button>
+                    ) : data.settings.cursor_locked ||
+                      data.settings.game_mode ? (
+                      <button
+                        className="button secondary"
+                        onClick={() => navigate("preferences")}
+                      >
+                        Open Preferences
+                      </button>
+                    ) : null)}
                 </div>
               )}
-              <Arrangement
-                data={data}
-                save={(layout) =>
-                  run(
-                    () => call("save_layout", { layout }),
-                    "Display arrangement saved",
-                  )
-                }
-                action={(command, args, message) =>
-                  run(() => call(command, args), message)
-                }
-                add={() => setAdd(true)}
-              />
-              <div className="workspace-bottom">
-                <section className="panel computers-panel">
-                  <div className="section-heading">
-                    <h2>On your desk</h2>
-                    <button
-                      className="text-button"
-                      onClick={() => setPage("computers")}
-                    >
-                      Manage computers
-                      <ChevronRight size={15} />
-                    </button>
-                  </div>
-                  <ComputerRow device={data.local} local />
-                  <>
-                    {connected.map((p) => (
-                      <ComputerRow
-                        key={p.device.id}
-                        device={p.device}
-                        peer={p}
-                      />
-                    ))}
-                  </>
-                  {!connected.length && (
-                    <div className="inline-empty">
-                      <Wifi size={20} />
-                      <p>
-                        Install the app on another computer, then pair it here.
-                      </p>
-                      <button
-                        className="text-button"
-                        onClick={() => setAdd(true)}
-                      >
-                        Add a computer
-                      </button>
-                    </div>
-                  )}
-                </section>
-                <section className="panel sharing-panel">
-                  <h2>What follows your cursor</h2>
-                  <Feature
-                    icon={Keyboard}
-                    title="Mouse & keyboard"
-                    description="Input moves to the active computer."
-                    on={!data.settings.paused}
-                  />
-                  <Feature
-                    icon={Clipboard}
-                    title="Shared clipboard"
-                    description="Text, formatting, and images."
-                    on={
-                      data.settings.clipboard_text ||
-                      data.settings.clipboard_images
-                    }
-                  />
-                  <Feature
-                    icon={File}
-                    title="Local file transfers"
-                    description="Files stay on your network."
-                    on
-                  />
-                  <button
-                    className="text-button"
-                    onClick={() => setPage("preferences")}
-                  >
-                    Adjust sharing
-                    <ChevronRight size={15} />
-                  </button>
-                </section>
-              </div>
-              <div className="shortcut-tip">
-                <Keyboard size={16} />
-                <span>
-                  Need your cursor back? Press <kbd>Ctrl</kbd> + <kbd>Alt</kbd>{" "}
-                  + <kbd>Esc</kbd> on the source computer.
-                </span>
-              </div>
-            </>
-          )}
+            <Arrangement
+              data={data}
+              save={(layout) =>
+                run(
+                  () => call("save_layout", { layout }),
+                  "Display arrangement saved",
+                )
+              }
+              action={(command, args, message) =>
+                run(() => call(command, args), message)
+              }
+            />
+            <div className="shortcut-tip">
+              <Keyboard size={16} />
+              <span>
+                Return input to the source computer with <kbd>Ctrl</kbd> +{" "}
+                <kbd>Alt</kbd> + <kbd>Esc</kbd>.
+              </span>
+            </div>
+          </div>
           {page === "computers" && (
             <>
-              <div className="section-heading section-space">
-                <h2>{data.peers.length + 1} computers in this workspace</h2>
-                <button className="button primary" onClick={() => setAdd(true)}>
-                  <Plus size={17} />
-                  Add computer
-                </button>
-              </div>
-              <section className="panel device-list">
-                <ComputerRow device={data.local} local />
-                <>
-                  {data.peers.map((p) => (
-                    <div className="device-detail" key={p.device.id}>
-                      <ComputerRow device={p.device} peer={p} />
-                      <div className="device-actions">
-                        {!p.trusted ? (
-                          <button
-                            className="button primary"
-                            disabled={connecting}
-                            onClick={() => void beginPair(p)}
-                          >
-                            <ShieldCheck size={16} />
-                            Pair computer
-                          </button>
-                        ) : (
-                          <>
-                            {!p.connected && p.address && (
-                              <button
-                                className="button secondary"
-                                disabled={connecting}
-                                onClick={async () => {
-                                  setConnecting(true);
-                                  try {
-                                    await run(
-                                      () =>
-                                        call("connect_address", {
-                                          address: p.address,
-                                        }),
-                                      "Computer connected",
-                                    );
-                                  } finally {
-                                    setConnecting(false);
-                                  }
-                                }}
-                              >
-                                {connecting ? "Connecting…" : "Reconnect"}
-                              </button>
-                            )}
-                            <button
-                              className="button secondary"
-                              onClick={() => {
-                                setFilePeer(p.device.id);
-                                setPage("transfers");
-                              }}
-                              disabled={!p.connected}
-                            >
-                              <Upload size={16} />
-                              Send files
-                            </button>
-                            <button
-                              className="icon-button"
-                              aria-label={`Sharing permissions for ${p.device.name}`}
-                              onClick={() => setPermissionPeer(p)}
-                            >
-                              <Settings2 size={17} />
-                            </button>
-                            <button
-                              className="icon-button"
-                              aria-label={`Unpair ${p.device.name}`}
-                              onClick={() => {
-                                if (
-                                  window.confirm(
-                                    `Unpair ${p.device.name}? Its input and data access will be removed.`,
-                                  )
-                                )
-                                  void run(
-                                    () =>
-                                      call("forget_peer", { id: p.device.id }),
-                                    "Computer unpaired",
-                                  );
-                              }}
-                            >
-                              <Unplug size={17} />
-                            </button>
-                          </>
-                        )}
-                      </div>
-                      {p.last_error && (
-                        <p className="device-error">{p.last_error}</p>
-                      )}
-                    </div>
-                  ))}
-                </>
-              </section>
-              <div className="explanation">
-                <ShieldCheck size={24} />
-                <div>
-                  <h3>Discovery finds computers. Pairing grants access.</h3>
-                  <p>
-                    Compare the safety code on both screens before approving.
-                    Nearby computers cannot control your input or read your
-                    clipboard until you pair them.
-                  </p>
+              <section
+                className="panel device-list"
+                aria-labelledby="paired-heading"
+              >
+                <div className="section-heading device-list-heading">
+                  <h2 id="paired-heading">Your computers</h2>
+                  <button className="button secondary" onClick={openAdd}>
+                    <Plus size={16} />
+                    Add computer
+                  </button>
                 </div>
-              </div>
+                <ComputerRow device={data.local} local />
+                {paired.map((p) => (
+                  <div className="device-detail" key={p.device.id}>
+                    <ComputerRow device={p.device} peer={p} />
+                    <div className="device-actions">
+                      {!p.connected && p.address && (
+                        <button
+                          className="button secondary"
+                          disabled={connecting !== null}
+                          onClick={async () => {
+                            setConnecting(p.device.id);
+                            try {
+                              await run(
+                                () =>
+                                  call("connect_address", {
+                                    address: p.address,
+                                  }),
+                                "Connection requested",
+                              );
+                            } finally {
+                              setConnecting(null);
+                            }
+                          }}
+                        >
+                          {connecting === p.device.id
+                            ? "Connecting…"
+                            : "Reconnect"}
+                        </button>
+                      )}
+                      <button
+                        className="button secondary"
+                        onClick={() => {
+                          setFilePeer(p.device.id);
+                          navigate("transfers");
+                        }}
+                        disabled={!p.connected}
+                      >
+                        <Upload size={16} />
+                        Send files
+                      </button>
+                      <button
+                        className="icon-button"
+                        aria-label={`Sharing permissions for ${p.device.name}`}
+                        title="Sharing permissions"
+                        onClick={() => setPermissionPeer(p)}
+                      >
+                        <Settings2 size={17} />
+                      </button>
+                      <button
+                        className="icon-button"
+                        aria-label={`Unpair ${p.device.name}`}
+                        title="Unpair computer"
+                        onClick={() => {
+                          if (
+                            window.confirm(
+                              `Unpair ${p.device.name}? Its input and data access will be removed.`,
+                            )
+                          )
+                            void run(
+                              () => call("forget_peer", { id: p.device.id }),
+                              "Computer unpaired",
+                            );
+                        }}
+                      >
+                        <Unplug size={17} />
+                      </button>
+                    </div>
+                    {p.last_error && (
+                      <p className="device-error">{p.last_error}</p>
+                    )}
+                  </div>
+                ))}
+              </section>
+              <section
+                className="panel device-list"
+                aria-labelledby="nearby-heading"
+              >
+                <div className="section-heading device-list-heading">
+                  <div>
+                    <h2 id="nearby-heading">Nearby computers</h2>
+                    <p>
+                      Pair only after comparing the full safety code on both
+                      computers.
+                    </p>
+                  </div>
+                </div>
+                {nearby.map((p) => (
+                  <div className="device-detail" key={p.device.id}>
+                    <ComputerRow device={p.device} peer={p} />
+                    <div className="device-actions">
+                      <button
+                        className="button primary"
+                        disabled={connecting !== null}
+                        onClick={() => void beginPair(p)}
+                      >
+                        <ShieldCheck size={16} />
+                        {connecting === p.device.id
+                          ? "Checking…"
+                          : "Pair computer"}
+                      </button>
+                    </div>
+                    {p.last_error && !p.safety_code && (
+                      <p className="device-error">{p.last_error}</p>
+                    )}
+                  </div>
+                ))}
+                {!nearby.length && (
+                  <div className="discovery-empty">
+                    <Radio size={20} />
+                    <div>
+                      <strong>No nearby computers found</strong>
+                      <p>
+                        Keep the app open on both computers. If discovery is
+                        blocked, add the other computer by its local IP address.
+                      </p>
+                    </div>
+                  </div>
+                )}
+              </section>
+              <button
+                className="text-button"
+                onClick={() => navigate("diagnostics")}
+              >
+                <CircleAlert size={15} />
+                Connection help
+              </button>
             </>
           )}
           {page === "transfers" && (
@@ -921,7 +951,7 @@ export default function App() {
                   </span>
                   <button
                     className="text-button"
-                    onClick={() => setPage("preferences")}
+                    onClick={() => navigate("preferences")}
                   >
                     Change
                   </button>
@@ -937,6 +967,11 @@ export default function App() {
           {page === "preferences" && (
             <Preferences
               settings={data.settings}
+              appearance={appearance}
+              changeAppearance={(value) => {
+                saveAppearance(value);
+                setAppearance(value);
+              }}
               change={(patch) => void change(patch)}
               chooseFolder={async () => {
                 if (!native) {
@@ -1325,59 +1360,69 @@ export default function App() {
         </div>
       )}
       {add && (
-        <Dialog title="Add a computer" close={() => setAdd(false)}>
-          <p>
-            Install The Hopping Cursor on the other computer and use the same
-            local network. It should appear in Computers automatically.
-          </p>
-          <label className="field-label" htmlFor="address">
-            Connect by local IP address
-          </label>
-          <input
-            id="address"
-            value={address}
-            onChange={(e) => setAddress(e.target.value)}
-            placeholder="192.168.1.20:24810"
-          />
-          <p className="footnote">
-            Use this when automatic discovery is blocked. The encrypted
-            handshake will reveal the computer’s safety code.
-          </p>
-          <div className="dialog-actions">
-            <button
-              className="button secondary"
-              onClick={() => {
-                setPage("computers");
-                setAdd(false);
+        <Dialog
+          title="Add a computer"
+          close={() => setAdd(false)}
+          busy={connecting === "manual"}
+        >
+          <form onSubmit={(event) => void connectManually(event)}>
+            <p>
+              Open The Hopping Cursor on the other computer. If it doesn’t
+              appear under Nearby computers, enter its local address here.
+            </p>
+            <label className="field-label" htmlFor="address">
+              Local IP address and port
+            </label>
+            <input
+              id="address"
+              value={address}
+              onChange={(e) => {
+                setConnectError("");
+                setAddress(e.target.value);
               }}
-            >
-              View nearby computers
-            </button>
-            <button
-              className="button primary"
-              disabled={!address.trim() || connecting}
-              onClick={async () => {
-                setConnecting(true);
-                try {
-                  await call("connect_address", { address });
-                } catch (e) {
-                  notify(String(e));
-                }
-                await refresh();
-                setConnecting(false);
-                setPage("computers");
-                setAdd(false);
-              }}
-            >
-              {connecting ? "Connecting…" : "Connect"}
-            </button>
-          </div>
+              aria-describedby={connectError ? "connect-error" : "connect-hint"}
+              autoCapitalize="none"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder={`192.168.1.20:${data.listening_port}`}
+              readOnly={connecting === "manual"}
+            />
+            <p className="footnote" id="connect-hint">
+              Use the port shown in Diagnostics on the other computer. The
+              default is 24810.
+            </p>
+            {connectError && (
+              <p className="inline-error" role="alert" id="connect-error">
+                {connectError}
+              </p>
+            )}
+            <div className="dialog-actions">
+              <button
+                className="button secondary"
+                type="button"
+                disabled={connecting === "manual"}
+                onClick={() => {
+                  navigate("computers");
+                  setAdd(false);
+                }}
+              >
+                View nearby computers
+              </button>
+              <button
+                className="button primary"
+                disabled={!address.trim() || connecting !== null}
+              >
+                {connecting === "manual" ? "Connecting…" : "Connect"}
+              </button>
+            </div>
+          </form>
         </Dialog>
       )}
       {pair && (
         <Dialog
           title={`Pair with ${pair.device.name}`}
           close={() => setPair(null)}
+          busy={approving}
         >
           <p>
             Open pairing on both computers. The entire safety code below must
@@ -1401,25 +1446,44 @@ export default function App() {
             Pairing permits input, clipboard, and file sharing. You can unpair
             this computer at any time.
           </p>
+          {pairError && (
+            <p className="inline-error" role="alert">
+              {pairError}
+            </p>
+          )}
           <div className="dialog-actions">
-            <button className="button secondary" onClick={() => setPair(null)}>
+            <button
+              className="button secondary"
+              disabled={approving}
+              onClick={() => setPair(null)}
+            >
               Cancel
             </button>
             <button
               className="button primary"
-              disabled={!matched}
-              onClick={() =>
-                void run(async () => {
+              disabled={!matched || approving}
+              onClick={async () => {
+                setApproving(true);
+                setPairError("");
+                try {
                   await call("approve_peer", {
                     id: pair.device.id,
                     publicKey: pair.public_key,
                   });
+                  await refresh();
                   setPair(null);
-                }, "Computer approved. Approve on the other computer too.")
-              }
+                  notify(
+                    "Computer approved. Approve on the other computer too.",
+                  );
+                } catch (e) {
+                  setPairError(String(e));
+                } finally {
+                  setApproving(false);
+                }
+              }}
             >
               <ShieldCheck size={16} />
-              Trust this computer
+              {approving ? "Approving…" : "Trust this computer"}
             </button>
           </div>
         </Dialog>
@@ -1527,30 +1591,6 @@ function ComputerRow({
     </div>
   );
 }
-function Feature({
-  icon: Icon,
-  title,
-  description,
-  on,
-}: {
-  icon: typeof Keyboard;
-  title: string;
-  description: string;
-  on: boolean;
-}) {
-  return (
-    <div className="feature-row">
-      <Icon size={19} />
-      <div>
-        <strong>{title}</strong>
-        <p>{description}</p>
-      </div>
-      <span className={`feature-check ${on ? "enabled" : ""}`}>
-        {on ? <Check size={14} /> : <Pause size={13} />}
-      </span>
-    </div>
-  );
-}
 function Health({ label, ok }: { label: string; ok: boolean }) {
   return (
     <div className={`health ${ok ? "ok" : ""}`}>
@@ -1637,25 +1677,35 @@ function TransferRow({
 function Dialog({
   title,
   close,
+  busy = false,
   children,
 }: {
   title: string;
   close: () => void;
+  busy?: boolean;
   children: React.ReactNode;
 }) {
   const ref = useRef<HTMLDialogElement>(null),
     titleId = useId();
-  useEffect(() => {
-    ref.current?.showModal();
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    dialog?.showModal();
+    return () => dialog?.close();
   }, []);
   return (
     <dialog
       aria-labelledby={titleId}
       ref={ref}
       className="dialog"
-      onCancel={close}
+      onCancel={(event) => {
+        event.preventDefault();
+        if (!busy) {
+          event.currentTarget.close();
+          close();
+        }
+      }}
       onClick={(e) => {
-        if (e.target === ref.current) {
+        if (!busy && e.target === ref.current) {
           const r = ref.current.getBoundingClientRect();
           if (
             e.clientX < r.left ||
@@ -1672,6 +1722,7 @@ function Dialog({
         <button
           className="icon-button"
           aria-label="Close dialog"
+          disabled={busy}
           onClick={close}
         >
           <X size={20} />
@@ -1683,10 +1734,14 @@ function Dialog({
 }
 function Preferences({
   settings: s,
+  appearance,
+  changeAppearance,
   change,
   chooseFolder,
 }: {
   settings: Settings;
+  appearance: Appearance;
+  changeAppearance: (value: Appearance) => void;
   change: (p: Partial<Settings>) => void;
   chooseFolder: () => Promise<void>;
 }) {
@@ -1694,6 +1749,33 @@ function Preferences({
   useEffect(() => setName(s.device_name), [s.device_name]);
   return (
     <div className="preferences-layout">
+      <section className="panel">
+        <h2>Appearance</h2>
+        <div className="setting-row">
+          <div>
+            <label htmlFor="appearance">
+              <strong>Theme</strong>
+            </label>
+            <p>System follows the appearance of this computer.</p>
+          </div>
+          <select
+            id="appearance"
+            value={appearance}
+            onChange={(event) => {
+              const value = appearances.find(
+                (option) => option === event.target.value,
+              );
+              if (value) changeAppearance(value);
+            }}
+          >
+            {appearances.map((option) => (
+              <option key={option} value={option}>
+                {option[0].toUpperCase() + option.slice(1)}
+              </option>
+            ))}
+          </select>
+        </div>
+      </section>
       <section className="panel">
         <h2>Sharing</h2>
         <Toggle
@@ -1852,12 +1934,10 @@ function Preferences({
 function Arrangement({
   data,
   save,
-  add,
   action,
 }: {
   data: Snapshot;
   save: (l: LayoutDisplay[]) => Promise<boolean>;
-  add: () => void;
   action: (
     command: string,
     args: Record<string, unknown>,
@@ -1871,6 +1951,12 @@ function Arrangement({
     [profile, setProfile] = useState(""),
     [profileDialog, setProfileDialog] = useState(false),
     [profileName, setProfileName] = useState("");
+  const [dragView, setDragView] = useState<{
+    scale: number;
+    x: number;
+    y: number;
+  } | null>(null);
+  const canvasHeight = 284;
   const canvas = useRef<HTMLDivElement>(null),
     [width, setWidth] = useState(760);
   const drag = useRef<{
@@ -1886,24 +1972,29 @@ function Arrangement({
   }, [data.layout, dirty]);
   useEffect(() => {
     if (!canvas.current) return;
-    const o = new ResizeObserver((entries) =>
-      setWidth(entries[0].contentRect.width),
-    );
+    const o = new ResizeObserver(([entry]) => {
+      if (entry.contentRect.width > 0) setWidth(entry.contentRect.width);
+    });
     o.observe(canvas.current);
     return () => o.disconnect();
   }, []);
-  const visible = data.layout.filter((d) => !d.hidden),
-    minX = Math.min(0, ...visible.map((d) => d.rect.x)),
-    minY = Math.min(0, ...visible.map((d) => d.rect.y)),
-    maxX = Math.max(1920, ...visible.map((d) => d.rect.x + d.rect.width)),
-    maxY = Math.max(1080, ...visible.map((d) => d.rect.y + d.rect.height));
-  const scale = Math.min(
-      (width - 110) / (maxX - minX),
-      210 / (maxY - minY),
-      0.22,
-    ),
-    originX = (width - (maxX - minX) * scale) / 2 - minX * scale,
-    originY = (285 - (maxY - minY) * scale) / 2 - minY * scale;
+  const visible = draft.filter((d) => !d.hidden);
+  const minX = Math.min(...visible.map((d) => d.rect.x));
+  const minY = Math.min(...visible.map((d) => d.rect.y));
+  const spanX = Math.max(...visible.map((d) => d.rect.x + d.rect.width)) - minX;
+  const spanY =
+    Math.max(...visible.map((d) => d.rect.y + d.rect.height)) - minY;
+  const fittedScale = visible.length
+    ? Math.min(
+        Math.max(1, width - 52) / spanX,
+        (canvasHeight - 56) / spanY,
+        0.22,
+      )
+    : 1;
+  const scale = dragView?.scale ?? fittedScale;
+  const originX = dragView?.x ?? (width - spanX * scale) / 2 - minX * scale;
+  const originY =
+    dragView?.y ?? (canvasHeight - spanY * scale) / 2 - minY * scale;
   const device = (id: string) =>
     id === data.local.id
       ? data.local
@@ -1957,6 +2048,7 @@ function Arrangement({
       });
     });
     setDirty(true);
+    setProfile("");
   };
   const move = (id: string, x: number, y: number) => {
     setDraft((old) => {
@@ -1984,6 +2076,7 @@ function Arrangement({
       );
     });
     setDirty(true);
+    setProfile("");
   };
   const submit = async () => {
     setSaving(true);
@@ -1995,17 +2088,12 @@ function Arrangement({
     <section className="panel arrangement">
       <div className="arrangement-heading">
         <div>
-          <h2>Arrange your displays</h2>
+          <h2>Display arrangement</h2>
           <p>
-            Place screens like they sit on your desk. Touching edges let your
-            cursor cross. Save here, then share the arrangement and apply it on
-            the other computer for control in both directions.
+            Drag screens until the edges you want to cross touch. For keyboard
+            moves, select a screen and use the arrow keys.
           </p>
         </div>
-        <button className="button secondary" onClick={add}>
-          <Plus size={16} />
-          Add computer
-        </button>
       </div>
       {(data.layout_offers || []).map((offer) => (
         <div className="notice" key={offer.peer_id} role="status">
@@ -2059,13 +2147,12 @@ function Arrangement({
         </div>
       ))}
       <div className="canvas-toolbar">
-        <span>
-          <span className="status-dot" />
-          Drag to arrange <span className="toolbar-separator">/</span> Select a
-          screen and use arrow keys
-        </span>
+        {dirty ? (
+          <Badge tone="warning">Unsaved changes</Badge>
+        ) : (
+          <span>Saved arrangement</span>
+        )}
         <div>
-          {dirty && <Badge tone="warning">Unsaved changes</Badge>}
           <button
             className="text-button"
             disabled={
@@ -2086,11 +2173,16 @@ function Arrangement({
           >
             Share arrangement
           </button>
-          <button className="text-button" onClick={useNativeOrder}>
+          <button
+            className="text-button"
+            disabled={saving}
+            onClick={useNativeOrder}
+          >
             Use OS display order
           </button>
           <button
             className="text-button"
+            disabled={!dirty || saving}
             onClick={() => {
               setDraft(data.layout);
               setDirty(false);
@@ -2111,156 +2203,149 @@ function Arrangement({
       <div
         className="display-canvas"
         ref={canvas}
+        style={{ height: canvasHeight }}
+        role="group"
+        tabIndex={-1}
         aria-label="Display arrangement canvas"
       >
-        <div className="canvas-hint">
-          <MousePointer2 size={14} />
-          Your physical desk, mapped
-        </div>
-        {draft
-          .filter((d) => !d.hidden)
-          .map((d) => {
-            const owner = device(d.device_id);
-            const isLocal = d.device_id === data.local.id,
-              online =
-                isLocal ||
-                data.peers.some(
-                  (p) => p.device.id === d.device_id && p.connected,
-                );
-            const id = key(d);
-            const chosen = selected === id;
-            return (
-              <div
-                className={`display-tile ${isLocal ? "source" : ""} ${chosen ? "chosen" : ""} ${online ? "" : "offline"}`}
-                key={id}
-                style={{
-                  left: originX + d.rect.x * scale,
-                  top: originY + d.rect.y * scale,
-                  width: d.rect.width * scale,
-                  height: d.rect.height * scale,
+        {visible.map((d) => {
+          const owner = device(d.device_id);
+          const isLocal = d.device_id === data.local.id,
+            online =
+              isLocal ||
+              data.peers.some(
+                (p) => p.device.id === d.device_id && p.connected,
+              );
+          const id = key(d);
+          const chosen = selected === id;
+          const compact =
+            d.rect.width * scale < 155 || d.rect.height * scale < 104;
+          const displayName = `${owner?.name || "Offline computer"} display${(owner?.displays.length || 0) > 1 ? ` ${displayLabel(d)}` : ""}`;
+          return (
+            <div
+              className={`display-tile ${isLocal ? "source" : ""} ${chosen ? "chosen" : ""} ${online ? "" : "offline"} ${compact ? "compact" : ""}`}
+              key={id}
+              style={{
+                left: originX + d.rect.x * scale,
+                top: originY + d.rect.y * scale,
+                width: d.rect.width * scale,
+                height: d.rect.height * scale,
+              }}
+            >
+              <button
+                className="screen-drag"
+                aria-label={`Arrange ${displayName}`}
+                aria-pressed={chosen}
+                title={displayName}
+                onFocus={() => setSelected(id)}
+                onPointerDown={(e) => {
+                  if (e.button !== 0 || saving) return;
+                  setDragView({ scale, x: originX, y: originY });
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  drag.current = {
+                    key: id,
+                    x: e.clientX,
+                    y: e.clientY,
+                    left: d.rect.x,
+                    top: d.rect.y,
+                    scale,
+                  };
+                  setSelected(id);
+                }}
+                onPointerMove={(e) => {
+                  const p = drag.current;
+                  if (p && p.key === id)
+                    move(
+                      id,
+                      p.left + (e.clientX - p.x) / p.scale,
+                      p.top + (e.clientY - p.y) / p.scale,
+                    );
+                }}
+                onLostPointerCapture={() => {
+                  drag.current = null;
+                  setDragView(null);
+                }}
+                onKeyDown={(e) => {
+                  if (saving) return;
+                  const step = e.shiftKey ? 400 : 80;
+                  if (
+                    [
+                      "ArrowLeft",
+                      "ArrowRight",
+                      "ArrowUp",
+                      "ArrowDown",
+                    ].includes(e.key)
+                  ) {
+                    e.preventDefault();
+                    move(
+                      id,
+                      d.rect.x +
+                        (e.key === "ArrowLeft"
+                          ? -step
+                          : e.key === "ArrowRight"
+                            ? step
+                            : 0),
+                      d.rect.y +
+                        (e.key === "ArrowUp"
+                          ? -step
+                          : e.key === "ArrowDown"
+                            ? step
+                            : 0),
+                    );
+                  }
                 }}
               >
-                <button
-                  className="screen-drag"
-                  aria-label={`Arrange ${owner?.name || "Offline computer"} display${(owner?.displays.length || 0) > 1 ? ` ${displayLabel(d)}` : ""}`}
-                  onFocus={() => setSelected(id)}
-                  onPointerDown={(e) => {
-                    if (e.button !== 0) return;
-                    e.currentTarget.setPointerCapture(e.pointerId);
-                    drag.current = {
-                      key: id,
-                      x: e.clientX,
-                      y: e.clientY,
-                      left: d.rect.x,
-                      top: d.rect.y,
-                      scale,
-                    };
-                    setSelected(id);
-                  }}
-                  onPointerMove={(e) => {
-                    const p = drag.current;
-                    if (p && p.key === id)
-                      move(
-                        id,
-                        p.left + (e.clientX - p.x) / p.scale,
-                        p.top + (e.clientY - p.y) / p.scale,
-                      );
-                  }}
-                  onPointerUp={() => {
-                    drag.current = null;
-                  }}
-                  onPointerCancel={() => {
-                    drag.current = null;
-                  }}
-                  onKeyDown={(e) => {
-                    const step = e.shiftKey ? 400 : 80;
-                    if (
-                      [
-                        "ArrowLeft",
-                        "ArrowRight",
-                        "ArrowUp",
-                        "ArrowDown",
-                      ].includes(e.key)
-                    ) {
-                      e.preventDefault();
-                      move(
-                        id,
-                        d.rect.x +
-                          (e.key === "ArrowLeft"
-                            ? -step
-                            : e.key === "ArrowRight"
-                              ? step
-                              : 0),
-                        d.rect.y +
-                          (e.key === "ArrowUp"
-                            ? -step
-                            : e.key === "ArrowDown"
-                              ? step
-                              : 0),
-                      );
-                    }
-                  }}
-                >
-                  <span className="screen-top">
-                    <OsIcon os={owner?.platform || ""} />
-                    <span>
-                      {isLocal
-                        ? "This computer"
-                        : online
-                          ? "Connected"
-                          : "Offline"}
-                    </span>
-                    <span className={`status-dot ${online ? "" : "gray"}`} />
+                <span className="screen-top">
+                  <OsIcon os={owner?.platform || ""} />
+                  <span>
+                    {isLocal
+                      ? "This computer"
+                      : online
+                        ? "Connected"
+                        : "Offline"}
                   </span>
-                  <strong>{owner?.name || "Offline computer"}</strong>
-                  <small>{displayLabel(d)}</small>
-                  <small>
-                    {d.rect.width} × {d.rect.height}
-                  </small>
-                  {d.device_id === data.active_device && (
-                    <span className="cursor-indicator">
-                      <MousePointer2 size={21} fill="currentColor" />
-                      <span>Your input</span>
-                    </span>
-                  )}
-                </button>
-                <div className="monitor-base" />
-                <div className="display-caption">
-                  {platform(owner?.platform || "")}
-                  <button
-                    className="icon-button"
-                    aria-label={`Hide ${owner?.name || "offline computer"} display`}
-                    onClick={() => {
-                      setDraft((old) =>
-                        old.map((item) =>
-                          key(item) === id ? { ...item, hidden: true } : item,
-                        ),
-                      );
-                      setDirty(true);
-                    }}
-                  >
-                    <EyeOff size={13} />
-                  </button>
-                </div>
-              </div>
-            );
-          })}
+                  <span className={`status-dot ${online ? "" : "gray"}`} />
+                </span>
+                <strong>{owner?.name || "Offline computer"}</strong>
+                <small>{displayLabel(d)}</small>
+                <small>
+                  {d.rect.width} × {d.rect.height}
+                </small>
+                {d.device_id === data.active_device && (
+                  <span className="cursor-indicator">
+                    <MousePointer2 size={21} fill="currentColor" />
+                    <span>Your input</span>
+                  </span>
+                )}
+              </button>
+              <button
+                className="icon-button hide-display"
+                aria-label={`Hide ${displayName}`}
+                title="Hide display"
+                disabled={saving}
+                onClick={() => {
+                  setDraft((old) =>
+                    old.map((item) =>
+                      key(item) === id ? { ...item, hidden: true } : item,
+                    ),
+                  );
+                  setDirty(true);
+                  setProfile("");
+                  if (chosen) setSelected("");
+                  canvas.current?.focus({ preventScroll: true });
+                }}
+              >
+                <EyeOff size={14} />
+              </button>
+            </div>
+          );
+        })}
         {!draft.filter((d) => !d.hidden).length && (
           <div className="empty-state">
             <Monitor size={25} />
             <p>Show a display below to arrange your workspace.</p>
           </div>
         )}
-      </div>
-      <div className="canvas-footer">
-        <span>
-          <ShieldCheck size={15} />
-          Only paired computers receive input.
-        </span>
-        <span>
-          <MousePointer2 size={15} />
-          Edges switch automatically
-        </span>
       </div>
       {selected &&
         draft.some((d) => key(d) === selected) &&
@@ -2301,7 +2386,17 @@ function Arrangement({
               </select>
               <button
                 className="button small secondary"
-                disabled={d.hidden || data.settings.paused}
+                disabled={
+                  d.hidden ||
+                  data.settings.paused ||
+                  (d.device_id !== data.local.id &&
+                    !data.peers.some(
+                      (p) =>
+                        p.device.id === d.device_id &&
+                        p.connected &&
+                        data.peer_permissions[d.device_id]?.input,
+                    ))
+                }
                 onClick={() =>
                   void action(
                     "jump_to_display",
@@ -2320,6 +2415,7 @@ function Arrangement({
         <select
           id="layout-profile"
           value={profile}
+          disabled={dirty || saving}
           onChange={async (e) => {
             const name = e.target.value;
             if (
@@ -2338,7 +2434,11 @@ function Arrangement({
             </option>
           ))}
         </select>
-        <button className="text-button" onClick={() => setProfileDialog(true)}>
+        <button
+          className="text-button"
+          disabled={saving}
+          onClick={() => setProfileDialog(true)}
+        >
           Save as profile
         </button>
         {profile && (
@@ -2387,7 +2487,10 @@ function Arrangement({
               className="button primary"
               disabled={!profileName.trim()}
               onClick={async () => {
-                if (dirty && !(await save(draft))) return;
+                if (dirty) {
+                  if (!(await save(draft))) return;
+                  setDirty(false);
+                }
                 if (
                   await action(
                     "save_profile",
@@ -2395,7 +2498,6 @@ function Arrangement({
                     "Layout profile saved",
                   )
                 ) {
-                  setDirty(false);
                   setProfile(profileName.trim());
                   setProfileDialog(false);
                   setProfileName("");
@@ -2416,6 +2518,7 @@ function Arrangement({
               <button
                 className="button small secondary"
                 key={key(d)}
+                disabled={saving}
                 onClick={() => {
                   setDraft((old) =>
                     old.map((item) =>
@@ -2423,6 +2526,7 @@ function Arrangement({
                     ),
                   );
                   setDirty(true);
+                  setProfile("");
                 }}
               >
                 <Eye size={13} />

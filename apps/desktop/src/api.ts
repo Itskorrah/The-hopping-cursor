@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import { version } from "../package.json";
 import type { Snapshot, Settings, LayoutDisplay } from "./types";
 export const native = "__TAURI_INTERNALS__" in window;
 const key = "hopping-cursor-interface-preview-v1";
@@ -105,7 +106,7 @@ const sample: Snapshot = {
   diagnostics: [
     "Interface preview loaded. No native input, network, or file sharing is running.",
   ],
-  version: "0.1.5",
+  version,
   session_available: true,
 };
 let preview: Snapshot;
@@ -115,6 +116,7 @@ try {
 } catch {
   preview = structuredClone(sample);
 }
+preview.version = version;
 preview.layout_offers ??= [];
 preview.settings.clipboard_files ??= false;
 preview.profiles ??= [];
@@ -181,6 +183,11 @@ export async function call<T = void>(
         p.trusted = true;
         p.connected = true;
         p.last_error = null;
+        preview.peer_permissions[p.device.id] = {
+          input: true,
+          clipboard: true,
+          files: true,
+        };
         if (!preview.layout.some((d) => d.device_id === p.device.id))
           preview.layout.push({
             device_id: p.device.id,

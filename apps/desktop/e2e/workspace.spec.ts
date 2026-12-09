@@ -10,9 +10,7 @@ test.beforeEach(async ({ page }) => {
   await page.goto("/");
   await page.evaluate(() => localStorage.clear());
   await page.reload();
-  await expect(
-    page.getByRole("heading", { name: "Your desk, connected." }),
-  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Workspace" })).toBeVisible();
 });
 test.afterEach(() => expect(errors).toEqual([]));
 test("scroll diagnostics show receiver policy and queue pressure without sample counters by default", async ({
@@ -433,9 +431,7 @@ test("all pages pass accessibility checks", async ({ page }) => {
 });
 test("small screens stay within the viewport", async ({ page }) => {
   await page.setViewportSize({ width: 390, height: 844 });
-  await expect(
-    page.getByRole("heading", { name: "Your desk, connected." }),
-  ).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Workspace" })).toBeVisible();
   expect(
     await page.evaluate(
       () => document.documentElement.scrollWidth <= window.innerWidth,
@@ -534,4 +530,85 @@ test("shared layout review preserves unsaved edits and requires applying", async
   ).toBe(true);
   expect(saved.layout_offers).toEqual([]);
   expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+});
+
+test("appearance follows the system live and a manual choice survives reload", async ({
+  page,
+}) => {
+  await page.emulateMedia({ colorScheme: "dark", reducedMotion: "reduce" });
+  const root = page.locator("html");
+  await expect(root).toHaveCSS("color-scheme", "dark");
+  await page.getByRole("button", { name: "Preferences", exact: true }).click();
+  const theme = page.getByLabel("Theme", { exact: true });
+  await expect(theme).toHaveValue("system");
+  await page.emulateMedia({ colorScheme: "light" });
+  await expect(root).toHaveCSS("color-scheme", "light");
+  await theme.selectOption("dark");
+  await expect(root).toHaveCSS("color-scheme", "dark");
+  await page.reload();
+  await expect(root).toHaveCSS("color-scheme", "dark");
+  await expect(
+    page.getByRole("button", { name: "Pause", exact: true }),
+  ).toHaveCSS("transition-duration", "0s");
+  await page.getByRole("button", { name: "Preferences", exact: true }).click();
+  await expect(theme).toHaveValue("dark");
+  await theme.selectOption("system");
+  await expect(root).toHaveCSS("color-scheme", "light");
+});
+
+test("an empty desk guides setup and a manual connection error stays with the address", async ({
+  page,
+}) => {
+  await page.getByRole("button", { name: "Pause", exact: true }).click();
+  await page.getByRole("button", { name: "Resume", exact: true }).click();
+  await page.evaluate(() => {
+    const key = "hopping-cursor-interface-preview-v1";
+    const snapshot = JSON.parse(localStorage.getItem(key)!);
+    snapshot.peers = [];
+    snapshot.layout = snapshot.layout.filter(
+      (entry: { device_id: string }) => entry.device_id === snapshot.local.id,
+    );
+    localStorage.setItem(key, JSON.stringify(snapshot));
+  });
+  await page.reload();
+  await page.getByRole("button", { name: "Find a computer" }).click();
+  await expect(page.getByText("No nearby computers found")).toBeVisible();
+  const add = page.getByRole("button", { name: "Add computer", exact: true });
+  await add.click();
+  const dialog = page.getByRole("dialog", { name: "Add a computer" });
+  const address = dialog.getByLabel("Local IP address and port");
+  await address.fill("192.168.1.20:24810");
+  await address.press("Enter");
+  await expect(dialog.getByRole("alert")).toContainText(
+    "Network connections run in the desktop app",
+  );
+  await expect(address).toHaveValue("192.168.1.20:24810");
+  expect((await new AxeBuilder({ page }).analyze()).violations).toEqual([]);
+  await page.keyboard.press("Escape");
+  await expect(dialog).not.toBeVisible();
+  await expect(add).toBeFocused();
+});
+
+test("display edits survive navigation and return input restores the source", async ({
+  page,
+}) => {
+  const map = page.getByRole("group", { name: "Display arrangement canvas" });
+  const screen = map.getByRole("button", { name: "Arrange Design PC display" });
+  await screen.press("ArrowRight");
+  await expect(screen).toHaveAttribute("aria-pressed", "true");
+  await expect(page.getByText("Unsaved changes")).toBeVisible();
+  await page.getByRole("button", { name: "Preferences", exact: true }).click();
+  await page.getByRole("button", { name: "Workspace", exact: true }).click();
+  await expect(page.getByText("Unsaved changes")).toBeVisible();
+  await page.getByRole("button", { name: "Reset", exact: true }).click();
+  await page.getByRole("button", { name: "Jump here", exact: true }).click();
+  await expect(screen.getByText("Your input")).toBeVisible();
+  await page
+    .getByRole("button", { name: "Bring input here", exact: true })
+    .click();
+  await expect(
+    map
+      .getByRole("button", { name: "Arrange Studio Mac display" })
+      .getByText("Your input"),
+  ).toBeVisible();
 });
