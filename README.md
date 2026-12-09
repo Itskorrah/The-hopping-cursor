@@ -7,7 +7,7 @@
 
   <p>
     A local-first desktop app for sharing a mouse, keyboard, clipboard and files
-    between <strong>Windows</strong> and <strong>macOS</strong>.
+    across <strong>Windows</strong> and <strong>macOS</strong> computers.
     No cloud account. No external relay. Just your computers, working together.
   </p>
 
@@ -30,19 +30,19 @@
 ---
 
 > [!IMPORTANT]
-> **Development alpha · v0.1.6 source tree.** The core application is implemented and basic Windows↔Mac control has been user-reported, but broader physical input, cursor visibility, permissions and reconnect testing remains open. Current packages are **not signed or notarised for public production distribution**. This is a project for controlled testing, not yet a dependable replacement for a mature software KVM.
+> **Development alpha · v0.1.6 source tree.** Windows and macOS are the desktop targets. Same-OS handoff and recovery fixes pass automated tests with simulated input over real encrypted loopback connections. Basic Windows↔Mac control has been user-reported. Physical Windows↔Windows, Mac↔Mac and extended Windows↔Mac acceptance are still open. Current packages are **not signed or notarised for public production distribution**. This is a project for controlled testing, not yet a dependable replacement for a mature software KVM.
 
 ## See it in action
 
 <p align="center">
   <img src="docs/images/workspace.jpg" width="900" alt="Actual macOS desktop app showing its workspace, a paired Windows PC and three arranged displays" />
 </p>
-<p align="center"><sub>Actual native macOS workspace captured during the October 2026 alpha. Not a browser mock-up; some controls have since evolved.</sub></p>
+<p align="center"><sub>Historical native macOS screenshot from the October 2026 alpha. The layout and controls now shown in Workspace have changed.</sub></p>
 
 The Hopping Cursor brings your displays into one workspace: move across a configured screen edge to hand input to a paired computer, or jump directly to a specific monitor. Each machine keeps running its own operating system and applications.
 
 <details>
-<summary><strong>View the Computers and pairing screen</strong></summary>
+<summary><strong>View the historical Computers screen</strong></summary>
 <br />
 <p align="center"><img src="docs/images/computers.png" width="850" alt="Computers management interface in The Hopping Cursor" /></p>
 </details>
@@ -56,13 +56,15 @@ The Hopping Cursor brings your displays into one workspace: move across a config
 | **Pair on your terms** | Find devices over local-network discovery or connect by private IP. Verify the full safety code on both computers, approve each side and revoke access at any time. |
 | **Keep the clipboard moving** | Exchange text, HTML and PNG images through encrypted connections, with per-peer and per-content controls and source privacy-marker checks. |
 | **Send files deliberately** | Encrypted, consent-based file transfers with progress, cancellation, size controls, SHA-256 verification and collision protection. Drop files **into the app window** or use file-clipboard actions. |
-| **Stay in control** | Pause sharing, bring input home, reconnect peers, configure permissions and inspect privacy-conscious diagnostics without recording typed keys or clipboard contents. |
+| **Stay in control** | Check sharing readiness, pause or bring input home from any page, reconnect peers and inspect diagnostics without recording typed keys or clipboard contents. |
+| **Choose an appearance** | Preferences offers System, Light and Dark. The choice stays on this computer and the app respects the OS reduced-motion setting. |
 
 ### Current capabilities and maturity
 
 | Area | State | What that means |
 | --- | --- | --- |
 | Encrypted local connections and mutual pairing | **Implemented** | Noise XX, pinned peer identities, safety-code verification and explicit approval have automated protocol coverage. |
+| Windows↔Windows and Mac↔Mac mouse and keyboard sharing | **Alpha** | Same-OS fixes cover quick return across an edge, cursor parking and takeover, held modifiers and buttons, shortcuts and reconnection. Automated engine regressions use simulated input. The physical two-computer acceptance checklist is open. |
 | Windows↔Mac mouse and keyboard sharing | **Alpha** | Native adapters and input recovery exist; basic control was user-reported, but extended two-device regression testing is incomplete. |
 | Multi-monitor layouts and monitor shortcuts | **Alpha** | Saved layouts and routing tests exist; unusual hardware, docks and scaling combinations still need physical validation. |
 | Clipboard and regular-file exchange | **Implemented; OS acceptance ongoing** | Encrypted transfer and consent paths have integration tests. Native cross-application behaviour needs broader tests. |
@@ -88,7 +90,7 @@ For full platform prerequisites, see [Building test installers](docs/BUILDING.md
 
 ### 2. Run the desktop app from source
 
-Clone the repository using an account with access:
+Clone the repository and run the desktop app.
 
 ~~~bash
 git clone https://github.com/Itskorrah/The-hopping-cursor.git
@@ -108,11 +110,12 @@ Run these commands on **each** computer. The first build requires the native dep
 
 ### 3. Connect and share a workspace
 
-1. **Pair securely.** Open **Computers** on both machines. Use discovery or **Add computer** with a private address (for example, `192.168.1.20:24810`). Compare the **entire safety code** on both screens and approve on **both** devices.
-2. **Arrange your monitors.** Open **Workspace**, position the displays so their intended crossing edges touch and save. Use **Share arrangement** to offer the layout; the receiving computer must explicitly accept it.
-3. **Start sharing.** Resume sharing on both devices, then move your pointer towards a connected edge. Your keyboard follows the active controller. You can also select a monitor and use **Jump here** or assign **Ctrl+Alt+1–9** hop shortcuts.
-4. **Always know how to recover.** Press **Ctrl+Alt+Escape** on the **source computer** to return control locally. **Pause** also returns input locally and stops active sharing. Keep access to a local mouse and keyboard on each machine during alpha testing.
-5. **Move a file.** Open **File transfers** or drop a file into the application window. The recipient must accept it. For files copied in Finder/Explorer, use **Send copied files**; a verified received file can be **copied for pasting**.
+1. **Pair the computers.** Open the app on both machines on the same private network. In **Computers → Nearby computers**, select **Pair computer**. If discovery is blocked, choose **Add computer** and enter the other computer’s local IP address and port (for example, `192.168.1.20:24810`). Compare the entire safety code on both screens before trusting the computer. Both sides need to approve.
+2. **Arrange the displays.** In **Workspace**, drag each screen into place or select it and use the arrow keys. The edges you want to cross must touch. Choose **Save layout**, then **Share arrangement**. On the other computer, review the offer in Workspace and choose **Apply arrangement**. You can also save named profiles.
+3. **Share input.** Choose **Resume** if sharing is paused. Once the status says **Workspace ready**, move the pointer across a configured edge. The keyboard follows the pointer. Select a display and choose **Jump here** or assign a **Ctrl+Alt+1–9** shortcut.
+4. **Recover locally.** Use **Bring input here** or press **Ctrl+Alt+Escape** on the source computer. **Pause** returns input locally and stops sharing. If a paired device stays offline, open **Computers → Reconnect** and check **Diagnostics** if it still fails. Keep a local mouse and keyboard available on each machine during alpha testing.
+5. **Adjust everyday settings.** In **Preferences → Appearance**, select **System**, **Light** or **Dark**. Preferences also controls the clipboard, cursor lock, game mode and receiving files.
+6. **Send a file.** Open **File transfers**, choose a paired computer and select files, or drop files into the app window. The recipient approves by default. Use **Send copied files** for regular files copied in Finder or Explorer.
 
 Closing the main window leaves the sharing engine running in the tray. Use **Quit application** or the tray's **Quit** action to stop it completely. Use non-sensitive test data during initial setup.
 
@@ -155,7 +158,7 @@ node scripts/verify-local.mjs
 node scripts/verify-local.mjs --native
 ~~~
 
-The verifier invokes Node smoke tests, Rust formatting, strict Clippy, Cargo tests, TypeScript checking, the frontend build and Playwright. Install dependencies with `npm ci` and Playwright Chromium with `npx playwright install chromium` first. It reports failing and missing steps rather than declaring an incomplete run successful.
+The verifier runs Node smoke tests, Rust formatting, strict Clippy, Cargo tests, TypeScript checking, the frontend build and Playwright in light and dark appearances. Install dependencies with `npm ci` and Playwright Chromium with `npx playwright install chromium` first. It reports failing and missing steps rather than declaring an incomplete run successful.
 
 For individual development commands:
 
@@ -168,7 +171,9 @@ npm run build
 npm run test:ui
 ~~~
 
-**Evidence, not assumptions:** The [dated 0.1.6 Mac report](docs/TEST_0.1.6.md) records 75 passing default Rust tests, two separately invoked native cursor probes and 18 browser tests at that checkpoint. Those results are historical; they are not fresh verification of every current commit or a substitute for Windows↔Mac physical acceptance.
+The same-OS regression suite exercises cursor parking and takeover, rapid edge return, held buttons and modifiers, shortcut ordering, and disconnect/reconnect over two real encrypted loopback engines with simulated input. Playwright exercises setup, pairing confirmation, recovery, screen arrangement, preferences and accessibility in both themes. Browser preview and IPC mocks do not exercise OS event capture or injection.
+
+The [dated 0.1.6 Mac report](docs/TEST_0.1.6.md) covers a historical build. Use the [physical acceptance checklist](docs/PLATFORM_TESTING.md) to validate current builds on Windows pairs, Mac pairs and mixed pairs.
 
 See [development evidence](docs/DEVELOPMENT_STATUS.md), [physical testing](docs/PLATFORM_TESTING.md) and [installer build instructions](docs/BUILDING.md).
 
@@ -197,7 +202,7 @@ Linux can run the encrypted headless network and transfer tests but does not hav
 
 The goal is a dependable cross-platform desktop experience. These are real boundaries, not hidden footnotes:
 
-- **Physical reliability:** Complete extended Windows↔Mac acceptance for duplicate/hidden cursors, the first key after handoff, scrolling, modifier keys, international layouts, disconnect/reconnect, sleep/wake, permissions and mixed-DPI desks.
+- **Physical reliability:** Complete physical Windows↔Windows, Mac↔Mac and extended Windows↔Mac acceptance for duplicate/hidden cursors, the first key after handoff, scrolling, modifier keys, international layouts, disconnect/reconnect, sleep/wake, permissions and mixed-DPI desks.
 - **Windows-to-Mac shortcuts:** Alt+Tab → Command+Tab is under development in [PR #3](https://github.com/Itskorrah/The-hopping-cursor/pull/3), **not merged into `main`**. AltGr and non-US layouts still require careful native validation.
 - **File workflows:** Native Finder/Explorer drag across screen boundaries, folders and file promises are not implemented. The current file transfer and file-clipboard workflows are explicit.
 - **System integration:** No Windows secure-desktop/UAC input injection, synchronized lock/wake, hardware display dimming, complete media-key support or true raw/relative gaming input.
