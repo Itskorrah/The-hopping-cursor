@@ -1,3 +1,7 @@
+
+
+https://github.com/user-attachments/assets/64deb990-19a3-4ffd-b7f2-6bcafb81106e
+
 <div align="center">
   <img src="apps/desktop/src-tauri/icons/128x128.png" width="88" height="88" alt="The Hopping Cursor app icon" />
 
