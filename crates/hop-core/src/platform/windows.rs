@@ -565,6 +565,9 @@ impl Platform for Windows {
         }
         Ok(())
     }
+    fn manages_cursor_parking(&self) -> bool {
+        true
+    }
     fn suppressed_events(&self) -> Option<u64> {
         Some(self.suppressed.load(Ordering::Relaxed))
     }
@@ -1072,6 +1075,7 @@ mod tests {
     #[ignore = "Interactive desktop probe; quit other sharing engines and run serially"]
     fn parked_motion_reclaim_uses_source_position_and_keeps_first_displacement() {
         let native = Arc::new(Windows::new());
+        assert!(native.manages_cursor_parking());
         let observed = Arc::new(Mutex::new(Vec::new()));
         let events = observed.clone();
         let controller = Arc::downgrade(&native);

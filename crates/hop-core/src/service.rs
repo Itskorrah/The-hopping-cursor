@@ -37,10 +37,26 @@ pub(crate) struct State {
     pressed: BTreeSet<u16>,
     consumed: BTreeSet<u16>,
     local_position: (f64, f64),
-    edge: Option<(String, Instant)>,
+    edge: Option<(String, String, topology::Edge, Instant)>,
     buttons: BTreeSet<u8>,
-    last_motion: (f64, f64),
     pub clipboard_hash: Vec<u8>,
+}
+impl State {
+    fn held_keys(&self) -> impl Iterator<Item = u16> + '_ {
+        // Restore modifier state before replaying ordinary keys in a held chord.
+        self.pressed
+            .range(224..)
+            .chain(self.pressed.range(..224))
+            .copied()
+            .filter(|code| *code != 57 && !self.consumed.contains(code))
+    }
+
+    fn physical_input(&self) -> (Vec<u16>, Vec<u8>) {
+        (
+            self.held_keys().collect(),
+            self.buttons.iter().copied().collect(),
+        )
+    }
 }
 struct RoutingConfig {
     settings: Settings,
@@ -235,7 +251,6 @@ impl Service {
                 local_position: initial_position,
                 edge: None,
                 buttons: BTreeSet::new(),
-                last_motion: (0., 0.),
                 clipboard_hash: vec![],
             }),
             backend,
@@ -603,15 +618,13 @@ impl Service {
                 s.local_position,
             )
         };
-        self.release();
         let x = placement.rect.x + placement.rect.width / 2.;
         let y = placement.rect.y + placement.rect.height / 2.;
         let (nx, ny) = topology::to_native(&placement.rect, &native.bounds, x, y);
         if device_id == local.id {
-            self.backend.inject(&InputEvent::Move { x: nx, y: ny })?;
-            self.restore_physical();
-            return Ok(());
+            return self.release_to(Some((nx, ny)));
         }
+        self.release();
         if !self.backend.manages_cursor_parking() {
             let park = local
                 .displays
@@ -623,8 +636,8 @@ impl Service {
                 y: park.bounds.y + park.bounds.height / 2.,
             })?;
         }
-        self.release_physical_on_source();
         let mut state = self.state.lock().unwrap();
+        let held = state.physical_input();
         // Publish the Enter barrier while ownership is locked. A keyboard
         // callback on another native thread must never enqueue its first key
         // ahead of the remote lease.
@@ -644,6 +657,7 @@ impl Service {
             return_y: return_position.1,
         });
         drop(state);
+        self.release_physical_on_source(held);
         if let Err(e) = self.sync_forwarding() {
             self.release();
             return Err(e.context("Cannot suppress local input"));
@@ -744,21 +758,25 @@ impl Service {
         Ok(())
     }
     pub fn release(&self) {
-        let (active, inbound, away) = {
+        let _ = self.release_to(None);
+    }
+    fn release_to(&self, landing: Option<(f64, f64)>) -> Result<()> {
+        let (active, inbound, away, landing) = {
             let mut s = self.state.lock().unwrap();
             s.edge = None;
             let away = s.away.take().is_some();
             s.shared_keys.clear();
-            (s.active.take(), s.inbound.take(), away)
+            let active = s.active.take();
+            let landing = landing.or_else(|| active.as_ref().map(|a| (a.return_x, a.return_y)));
+            if let Some(position) = landing {
+                s.local_position = position;
+            }
+            (active, s.inbound.take(), away, landing)
         };
         let active_was_remote = active.is_some();
         let _ = self.sync_forwarding();
         if let Some(a) = active {
             self.send(&a.peer, Message::Leave);
-            let _ = self.backend.inject(&InputEvent::Move {
-                x: a.return_x,
-                y: a.return_y,
-            });
         }
         let had_inbound = inbound.is_some();
         if let Some(id) = inbound {
@@ -768,9 +786,13 @@ impl Service {
             self.announce_focus(&self.identity.id);
         }
         let _ = self.backend.inject(&InputEvent::ReleaseAll);
+        let movement = landing.map_or(Ok(()), |(x, y)| {
+            self.backend.inject(&InputEvent::Move { x, y })
+        });
         if active_was_remote {
             self.restore_physical();
         }
+        movement
     }
     pub fn shutdown(&self) {
         self.stop.send_replace(true);
@@ -1378,6 +1400,19 @@ impl Service {
         }
         sent
     }
+    fn finish_remote_visit(&self, id: &str) {
+        // An ordinary edge return keeps the input already accepted for the
+        // remote display. A full queue still needs the emergency release.
+        if let Some(channel) = self.channels.lock().unwrap().get(id) {
+            if !channel
+                .tx
+                .try_send((channel.epoch.load(Ordering::SeqCst), Message::Leave))
+            {
+                channel.epoch.fetch_add(1, Ordering::SeqCst);
+                let _ = channel.priority.send(Message::Leave);
+            }
+        }
+    }
     fn announce_focus(&self, target: &str) {
         let c = self.routing.load();
         let peers: Vec<_> = self
@@ -1703,31 +1738,44 @@ impl Service {
         let c = self.routing.load();
         let mut s = self.state.lock().unwrap();
         if let CapturedEvent::Input(InputEvent::Key { code, down }) = &event {
-            if *down {
-                s.pressed.insert(*code);
+            let new_press = if *down {
+                s.pressed.insert(*code)
             } else {
                 s.pressed.remove(code);
-            }
-            if *code == 41
-                && *down
-                && s.pressed.iter().any(|k| *k == 224 || *k == 228)
-                && s.pressed.iter().any(|k| *k == 226 || *k == 230)
-            {
-                drop(s);
-                self.release();
-                return true;
-            }
+                false
+            };
             if s.consumed.contains(code) {
                 if !down {
                     s.consumed.remove(code);
                 }
                 return true;
             }
-            if *down && !c.settings.paused {
+            if *code == 41
+                && new_press
+                && s.pressed.iter().any(|k| *k == 224 || *k == 228)
+                && s.pressed.iter().any(|k| *k == 226 || *k == 230)
+            {
+                s.consumed.insert(*code);
+                drop(s);
+                self.release();
+                return true;
+            }
+            if new_press && !c.settings.paused {
                 if let Some(binding) = c
                     .hop_keys
                     .iter()
-                    .find(|b| b.keys.iter().all(|k| s.pressed.contains(k)))
+                    .find(|b| {
+                        b.keys.contains(code)
+                            && b.keys.iter().all(|k| s.pressed.contains(k))
+                            && c.layout.iter().any(|display| {
+                                display.device_id == b.device_id
+                                    && display.display_id == b.display_id
+                                    && !display.hidden
+                            })
+                            && (b.device_id == s.local.id
+                                || s.peers.get(&b.device_id).is_some_and(|p| p.connected)
+                                    && c.peers.get(&b.device_id).is_some_and(|p| *p))
+                    })
                     .cloned()
                 {
                     for k in &binding.keys {
@@ -1741,6 +1789,7 @@ impl Service {
                         });
                     }
                     if let Err(e) = self.jump_to_display(&binding.device_id, &binding.display_id) {
+                        self.release();
                         self.note(format!("Hop shortcut: {e}"));
                     }
                     return true;
@@ -1757,6 +1806,9 @@ impl Service {
         if c.settings.paused {
             return false;
         }
+        if matches!(event, CapturedEvent::Unsupported) {
+            return s.active.is_some() || s.away.is_some();
+        }
         // Only physical events reach capture; injected events are filtered by adapters.
         // A local controller can reclaim an idle computer without a stuck cursor.
         if let CapturedEvent::Input(InputEvent::Key { code, down }) = &event {
@@ -1766,10 +1818,10 @@ impl Service {
                     code: *code,
                     down: *down,
                 };
-                drop(s);
                 if self.send(&owner, message) {
                     return true;
                 }
+                drop(s);
                 self.release();
                 return false;
             }
@@ -1799,15 +1851,7 @@ impl Service {
         }
         match event {
             CapturedEvent::Move { x, y, dx, dy } => {
-                if dx != 0. || dy != 0. {
-                    s.last_motion = (dx, dy);
-                }
-                let motion = if dx == 0. && dy == 0. {
-                    s.last_motion
-                } else {
-                    (dx, dy)
-                };
-                let (from, wx, wy, return_x, return_y) = if let Some(a) = &s.active {
+                let (from, wx, wy, return_x, return_y, pixel) = if let Some(a) = &s.active {
                     let Some(from) = c
                         .layout
                         .iter()
@@ -1821,7 +1865,7 @@ impl Service {
                         a.x + dx * c.settings.sensitivity,
                         a.y + dy * c.settings.sensitivity,
                     );
-                    (from.clone(), nx, ny, a.return_x, a.return_y)
+                    (from.clone(), nx, ny, a.return_x, a.return_y, (1., 1.))
                 } else {
                     let Some(display) = s
                         .local
@@ -1847,125 +1891,139 @@ impl Service {
                     };
                     let (cx, cy) = display.bounds.clamp(x, y);
                     let (wx, wy) = topology::to_workspace(&from.rect, &display.bounds, cx, cy);
+                    let pixel = (
+                        from.rect.width / display.bounds.width,
+                        from.rect.height / display.bounds.height,
+                    );
                     s.local_position = (cx, cy);
-                    (from.clone(), wx, wy, cx, cy)
+                    (from.clone(), wx, wy, cx, cy, pixel)
                 };
                 let next = if c.settings.cursor_locked || c.settings.game_mode {
                     None
                 } else {
-                    topology::adjacent(&c.layout, &from, wx, wy, motion.0, motion.1)
-                        .filter(|next| s.active.is_some() || next.device_id != s.local.id)
-                        .cloned()
+                    let candidates = c.layout.iter().filter(|next| {
+                        if next.device_id == s.local.id {
+                            s.active.is_some()
+                        } else {
+                            s.peers.get(&next.device_id).is_some_and(|p| p.connected)
+                                && c.peers.get(&next.device_id).is_some_and(|p| *p)
+                        }
+                    });
+                    topology::crossing(candidates, &from, (wx, wy), (dx, dy), pixel)
                 };
-                if let Some(next) = next {
-                    let online = next.device_id == s.local.id
-                        || s.peers.get(&next.device_id).is_some_and(|p| p.connected)
-                            && c.peers.get(&next.device_id).is_some_and(|p| *p);
-                    if online {
-                        let edge_id = format!("{}:{}", next.device_id, next.display_id);
-                        if s.edge.as_ref().is_none_or(|(id, _)| id != &edge_id) {
-                            s.edge = Some((edge_id, Instant::now()));
-                        }
-                        if s.edge.as_ref().unwrap().1.elapsed()
-                            >= Duration::from_millis(c.settings.edge_delay_ms)
+                let ready = if let Some((next, edge)) = next {
+                    let started = match &s.edge {
+                        Some((device, display, previous, started))
+                            if device == &next.device_id
+                                && display == &next.display_id
+                                && *previous == edge =>
                         {
-                            let (nx, ny) = next
-                                .rect
-                                .clamp(wx + motion.0.signum() * 3., wy + motion.1.signum() * 3.);
-                            let native = if next.device_id == s.local.id {
-                                s.local
-                                    .displays
-                                    .iter()
-                                    .find(|d| d.id == next.display_id)
-                                    .cloned()
-                            } else {
-                                s.peers
-                                    .get(&next.device_id)
-                                    .and_then(|p| {
-                                        p.device.displays.iter().find(|d| d.id == next.display_id)
-                                    })
-                                    .cloned()
-                            };
-                            if let Some(native) = native {
-                                let (px, py) =
-                                    topology::to_native(&next.rect, &native.bounds, nx, ny);
-                                let old = s.active.take();
-                                s.edge = None;
-                                if next.device_id == s.local.id {
-                                    drop(s);
-                                    let _ = self.sync_forwarding();
-                                    if let Some(a) = old {
-                                        self.send(&a.peer, Message::Leave);
-                                    }
-                                    let _ = self.backend.inject(&InputEvent::Move { x: px, y: py });
-                                    self.announce_focus(&self.identity.id);
-                                    self.restore_physical();
-                                    return true;
-                                }
-                                let peer = next.device_id.clone();
-                                let same_peer = old.as_ref().is_some_and(|a| a.peer == peer);
-                                if !self.queue_enter_locked(
-                                    &s,
-                                    &peer,
-                                    &next.display_id,
-                                    px,
-                                    py,
-                                    !same_peer,
-                                ) {
-                                    // Retain the old active lease for release,
-                                    // so a failed handoff cleans up both sides.
-                                    s.active = old;
-                                    drop(s);
-                                    self.send(&peer, Message::Leave);
-                                    self.release();
-                                    return false;
-                                }
-                                s.active = Some(Active {
-                                    peer: peer.clone(),
-                                    display: next.display_id.clone(),
-                                    x: nx,
-                                    y: ny,
-                                    return_x,
-                                    return_y,
-                                });
-                                let local_display = s
-                                    .local
-                                    .displays
-                                    .iter()
-                                    .find(|d| d.bounds.contains(return_x, return_y))
-                                    .unwrap_or(&s.local.displays[0]);
-                                let park_x =
-                                    local_display.bounds.x + local_display.bounds.width / 2.;
-                                let park_y =
-                                    local_display.bounds.y + local_display.bounds.height / 2.;
-                                drop(s);
-                                let old_was_local = old.is_none();
-                                if let Some(a) = old {
-                                    if !same_peer {
-                                        self.send(&a.peer, Message::Leave);
-                                    }
-                                }
-                                if old_was_local {
-                                    self.release_physical_on_source();
-                                }
-                                if !self.backend.manages_cursor_parking() {
-                                    let _ = self.backend.inject(&InputEvent::Move {
-                                        x: park_x,
-                                        y: park_y,
-                                    });
-                                }
-                                if let Err(e) = self.sync_forwarding() {
-                                    self.note(format!("Cannot suppress local input: {e}"));
-                                    self.release();
-                                    return false;
-                                }
-                                self.announce_focus(&peer);
-                                return true;
-                            }
+                            *started
                         }
-                    }
+                        _ => {
+                            let now = Instant::now();
+                            s.edge =
+                                Some((next.device_id.clone(), next.display_id.clone(), edge, now));
+                            now
+                        }
+                    };
+                    started.elapsed() >= Duration::from_millis(c.settings.edge_delay_ms)
                 } else {
                     s.edge = None;
+                    false
+                };
+                if let Some((next, edge)) = next.filter(|_| ready) {
+                    let (nx, ny) = edge.landing(&next.rect, wx, wy);
+                    let native = if next.device_id == s.local.id {
+                        s.local
+                            .displays
+                            .iter()
+                            .find(|d| d.id == next.display_id)
+                            .cloned()
+                    } else {
+                        s.peers
+                            .get(&next.device_id)
+                            .and_then(|p| {
+                                p.device.displays.iter().find(|d| d.id == next.display_id)
+                            })
+                            .cloned()
+                    };
+                    if let Some(native) = native {
+                        let (px, py) = topology::to_native(&next.rect, &native.bounds, nx, ny);
+                        let old = s.active.take();
+                        s.edge = None;
+                        if next.device_id == s.local.id {
+                            if let Some(a) = old {
+                                self.finish_remote_visit(&a.peer);
+                            }
+                            s.local_position = (px, py);
+                            drop(s);
+                            let _ = self.sync_forwarding();
+                            let _ = self.backend.inject(&InputEvent::Move { x: px, y: py });
+                            self.announce_focus(&self.identity.id);
+                            self.restore_physical();
+                            return true;
+                        }
+                        let peer = next.device_id.clone();
+                        let same_peer = old.as_ref().is_some_and(|a| a.peer == peer);
+                        let source_held = old.is_none().then(|| s.physical_input());
+                        if !self.queue_enter_locked(&s, &peer, &next.display_id, px, py, !same_peer)
+                        {
+                            // Retain the old active lease for release,
+                            // so a failed handoff cleans up both sides.
+                            s.active = old;
+                            drop(s);
+                            self.send(&peer, Message::Leave);
+                            self.release();
+                            return false;
+                        }
+                        s.active = Some(Active {
+                            peer: peer.clone(),
+                            display: next.display_id.clone(),
+                            x: nx,
+                            y: ny,
+                            return_x,
+                            return_y,
+                        });
+                        let local_display = s
+                            .local
+                            .displays
+                            .iter()
+                            .find(|d| d.bounds.contains(return_x, return_y))
+                            .unwrap_or(&s.local.displays[0]);
+                        let park_x = local_display.bounds.x + local_display.bounds.width / 2.;
+                        let park_y = local_display.bounds.y + local_display.bounds.height / 2.;
+                        let release_shared = source_held.is_some()
+                            && s.shared_keys.values().any(|keys| !keys.is_empty());
+                        if release_shared {
+                            s.shared_keys.clear();
+                        }
+                        if let Some(a) = old {
+                            if !same_peer {
+                                self.finish_remote_visit(&a.peer);
+                            }
+                        }
+                        drop(s);
+                        if release_shared {
+                            let _ = self.backend.inject(&InputEvent::ReleaseAll);
+                        }
+                        if let Some(held) = source_held {
+                            self.release_physical_on_source(held);
+                        }
+                        if !self.backend.manages_cursor_parking() {
+                            let _ = self.backend.inject(&InputEvent::Move {
+                                x: park_x,
+                                y: park_y,
+                            });
+                        }
+                        if let Err(e) = self.sync_forwarding() {
+                            self.note(format!("Cannot suppress local input: {e}"));
+                            self.release();
+                            return false;
+                        }
+                        self.announce_focus(&peer);
+                        return true;
+                    }
                 }
                 if let Some(a) = s.active.as_mut() {
                     a.x = wx;
@@ -1977,13 +2035,13 @@ impl Service {
                         .get(&peer)
                         .and_then(|p| p.device.displays.iter().find(|d| d.id == display))
                         .cloned();
-                    drop(s);
                     if let Some(native) = native {
                         let (px, py) = topology::to_native(&from.rect, &native.bounds, wx, wy);
                         if self.send(&peer, Message::Input(InputEvent::Move { x: px, y: py })) {
                             return true;
                         }
                     }
+                    drop(s);
                     self.release();
                     return false;
                 }
@@ -1998,7 +2056,6 @@ impl Service {
                         .map(|p| p.device.platform.clone())
                         .unwrap_or_default();
                     let source = s.local.platform.clone();
-                    drop(s);
                     if let InputEvent::Key { code, .. } = &mut input {
                         *code =
                             topology::map_key(*code, &source, &target, c.settings.map_modifiers);
@@ -2006,6 +2063,7 @@ impl Service {
                     if self.send(&id, Message::Input(input)) {
                         true
                     } else {
+                        drop(s);
                         self.release();
                         false
                     }
@@ -2013,22 +2071,10 @@ impl Service {
                     false
                 }
             }
-            CapturedEvent::Unsupported => s.active.is_some(),
+            CapturedEvent::Unsupported => unreachable!(),
         }
     }
-    fn physical(&self) -> (Vec<u16>, Vec<u8>) {
-        let s = self.state.lock().unwrap();
-        (
-            s.pressed
-                .iter()
-                .copied()
-                .filter(|k| *k != 57 && *k != 41 && !s.consumed.contains(k))
-                .collect(),
-            s.buttons.iter().copied().collect(),
-        )
-    }
-    fn release_physical_on_source(&self) {
-        let (keys, buttons) = self.physical();
+    fn release_physical_on_source(&self, (keys, buttons): (Vec<u16>, Vec<u8>)) {
         for code in keys {
             let _ = self.backend.inject(&InputEvent::Key { code, down: false });
         }
@@ -2040,7 +2086,7 @@ impl Service {
         }
     }
     fn restore_physical(&self) {
-        let (keys, buttons) = self.physical();
+        let (keys, buttons) = self.state.lock().unwrap().physical_input();
         for code in keys {
             let _ = self.backend.inject(&InputEvent::Key { code, down: true });
         }
@@ -2081,12 +2127,7 @@ impl Service {
             .get(id)
             .map(|p| p.device.platform.as_str())
             .unwrap_or("");
-        for code in state
-            .pressed
-            .iter()
-            .copied()
-            .filter(|k| *k != 57 && *k != 41 && !state.consumed.contains(k))
-        {
+        for code in state.held_keys() {
             if !self.send(
                 id,
                 Message::Input(InputEvent::Key {

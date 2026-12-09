@@ -218,9 +218,25 @@ extern "C" fn event_callback(_: Ref, kind: u32, event: Ref, user: Ref) -> Ref {
         if CGEventGetIntegerValueField(event, 42) == MARKER {
             return event;
         }
+        let motion = matches!(kind, 5 | 6 | 7 | 27);
+        let reclaim_position = if matches!(kind, 1..=7 | 22 | 25..=27) {
+            ctx.parked.lock().unwrap().map(|parking| {
+                if motion {
+                    let point = CGEventGetLocation(event);
+                    Point {
+                        x: parking.origin.x + (point.x - parking.anchor.x),
+                        y: parking.origin.y + (point.y - parking.anchor.y),
+                    }
+                } else {
+                    parking.origin
+                }
+            })
+        } else {
+            None
+        };
         let captured = match kind {
             5 | 6 | 7 | 27 => {
-                let p = CGEventGetLocation(event);
+                let p = reclaim_position.unwrap_or_else(|| CGEventGetLocation(event));
                 Some(CapturedEvent::Move {
                     x: p.x,
                     y: p.y,
@@ -260,16 +276,11 @@ extern "C" fn event_callback(_: Ref, kind: u32, event: Ref, user: Ref) -> Ref {
                 })
             }),
             12 => keys::mac_to_hid(CGEventGetIntegerValueField(event, 9) as u16).map(|code| {
-                let flags = CGEventGetFlags(event);
-                let mask = match code {
-                    224 | 228 => 1 << 18,
-                    225 | 229 => 1 << 17,
-                    226 | 230 => 1 << 19,
-                    227 | 231 => 1 << 20,
-                    57 => 1 << 16,
-                    _ => 0,
-                };
-                let down = flags & mask != 0 && !ctx.modifiers.contains(&code);
+                let down = keys::mac_modifier_down(
+                    code,
+                    CGEventGetFlags(event),
+                    ctx.modifiers.contains(&code),
+                );
                 if down {
                     ctx.modifiers.insert(code);
                 } else {
@@ -285,7 +296,7 @@ extern "C" fn event_callback(_: Ref, kind: u32, event: Ref, user: Ref) -> Ref {
             ctx.suppressed.fetch_add(1, Ordering::Relaxed);
             // Quartz can update the hardware cursor before an active session
             // filter deletes the event. Park it without generating another event.
-            if matches!(kind, 5 | 6 | 7 | 27) {
+            if motion {
                 let failed = ctx
                     .parked
                     .lock()
@@ -300,10 +311,16 @@ extern "C" fn event_callback(_: Ref, kind: u32, event: Ref, user: Ref) -> Ref {
             }
             std::ptr::null_mut()
         } else {
+            if let Some(position) =
+                reclaim_position.filter(|_| ctx.parked.lock().unwrap().is_none())
+            {
+                CGEventSetLocation(event, position);
+            }
             event
         }
     }
 }
+#[derive(Clone, Copy)]
 struct Parking {
     anchor: Point,
     origin: Point,
@@ -947,5 +964,59 @@ mod tests {
             CFRelease(unmapped);
             CFRelease(source);
         }
+    }
+
+    #[test]
+    fn mac_reclaim_motion_uses_the_saved_source_position() {
+        let parked = Arc::new(Mutex::new(Some(Parking {
+            anchor: Point { x: 500., y: 400. },
+            origin: Point { x: 120., y: 90. },
+        })));
+        let captured = Arc::new(Mutex::new(Vec::new()));
+        let mut context = TapContext {
+            callback: Arc::new({
+                let parked = parked.clone();
+                let captured = captured.clone();
+                move |event| {
+                    captured.lock().unwrap().push(event);
+                    parked.lock().unwrap().take();
+                    false
+                }
+            }),
+            tap: std::ptr::null_mut(),
+            modifiers: BTreeSet::new(),
+            parked,
+            suppressed: Arc::new(AtomicU64::new(0)),
+            natural_scroll: Arc::new(AtomicBool::new(false)),
+        };
+        // Call the tap directly. This does not move the system cursor.
+        unsafe {
+            let move_event =
+                CGEventCreateMouseEvent(std::ptr::null_mut(), 5, Point { x: 506., y: 397. }, 0);
+            assert!(!move_event.is_null());
+            CGEventSetIntegerValueField(move_event, 4, 6);
+            CGEventSetIntegerValueField(move_event, 5, -3);
+            assert_eq!(
+                event_callback(
+                    std::ptr::null_mut(),
+                    5,
+                    move_event,
+                    &mut context as *mut _ as Ref
+                ),
+                move_event
+            );
+            let position = CGEventGetLocation(move_event);
+            CFRelease(move_event);
+            assert_eq!((position.x, position.y), (126., 87.));
+        }
+        assert!(matches!(
+            captured.lock().unwrap().as_slice(),
+            [CapturedEvent::Move {
+                x: 126.,
+                y: 87.,
+                dx: 6.,
+                dy: -3.
+            }]
+        ));
     }
 }

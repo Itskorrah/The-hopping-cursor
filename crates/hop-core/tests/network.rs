@@ -239,6 +239,10 @@ async fn pre_handoff_held_modifier_and_first_new_key_are_forwarded_once() {
         code: 225,
         down: true
     })));
+    assert!(!p.a.capture(CapturedEvent::Input(InputEvent::Key {
+        code: 43,
+        down: true,
+    })));
     p.a.jump_to_display(&remote.id, &remote.displays[0].id)
         .unwrap();
     for event in [
@@ -248,6 +252,10 @@ async fn pre_handoff_held_modifier_and_first_new_key_are_forwarded_once() {
         },
         InputEvent::Key {
             code: 8,
+            down: false,
+        },
+        InputEvent::Key {
+            code: 43,
             down: false,
         },
         InputEvent::Key {
@@ -264,7 +272,7 @@ async fn pre_handoff_held_modifier_and_first_new_key_are_forwarded_once() {
             .iter()
             .filter(|e| matches!(e, InputEvent::Key { .. }))
             .count()
-            == 4
+            == 6
     })
     .await;
     let keys: Vec<_> =
@@ -283,12 +291,20 @@ async fn pre_handoff_held_modifier_and_first_new_key_are_forwarded_once() {
                 down: true
             },
             InputEvent::Key {
+                code: 43,
+                down: true,
+            },
+            InputEvent::Key {
                 code: 8,
                 down: true
             },
             InputEvent::Key {
                 code: 8,
                 down: false
+            },
+            InputEvent::Key {
+                code: 43,
+                down: false,
             },
             InputEvent::Key {
                 code: 225,
@@ -305,7 +321,7 @@ async fn pre_handoff_held_modifier_and_first_new_key_are_forwarded_once() {
             .any(|e| matches!(e, InputEvent::ReleaseAll))
     })
     .await;
-    assert_eq!(p.a.snapshot().keyboard_diagnostics.forwarded, 4);
+    assert_eq!(p.a.snapshot().keyboard_diagnostics.forwarded, 6);
 }
 
 #[tokio::test]
@@ -818,6 +834,15 @@ async fn held_keys_handoff_and_disconnect_return_input() {
         code: 224,
         down: true
     })));
+    let button_down = InputEvent::Button {
+        button: 0,
+        down: true,
+    };
+    let button_up = InputEvent::Button {
+        button: 0,
+        down: false,
+    };
+    assert!(!p.a.capture(CapturedEvent::Input(button_down.clone())));
     assert!(p.a.capture(CapturedEvent::Move {
         x: 1919.,
         y: 500.,
@@ -825,10 +850,11 @@ async fn held_keys_handoff_and_disconnect_return_input() {
         dy: 0.
     }));
     wait(|| {
-        p.pb.events.lock().unwrap().contains(&InputEvent::Key {
+        let events = p.pb.events.lock().unwrap();
+        events.contains(&InputEvent::Key {
             code: 224,
             down: true,
-        })
+        }) && events.contains(&button_down)
     })
     .await;
     assert!(p.pa.events.lock().unwrap().contains(&InputEvent::Key {
@@ -843,6 +869,182 @@ async fn held_keys_handoff_and_disconnect_return_input() {
         code: 224,
         down: true
     }));
+    assert!(p.pa.events.lock().unwrap().contains(&button_down));
+    assert_eq!(
+        p.pb.events.lock().unwrap().last(),
+        Some(&InputEvent::ReleaseAll)
+    );
+    assert!(!p.a.capture(CapturedEvent::Input(button_up)));
+    assert!(!p.a.capture(CapturedEvent::Input(InputEvent::Key {
+        code: 224,
+        down: false
+    })));
+
+    // Restart the same paired peer, and take the edge again using the saved layout.
+    let restarted_backend = Arc::new(Headless::default());
+    let restarted = start_test(p._b.path().to_owned(), Some(0), restarted_backend.clone())
+        .await
+        .unwrap();
+    p.a.connect(&format!("127.0.0.1:{}", restarted.listening_port))
+        .await
+        .unwrap();
+    wait(|| p.a.snapshot().peers.iter().any(|peer| peer.connected)).await;
+    assert!(p.a.capture(CapturedEvent::Move {
+        x: 1919.,
+        y: 500.,
+        dx: 4.,
+        dy: 0.
+    }));
+    wait(|| {
+        restarted_backend
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, InputEvent::Move { .. }))
+    })
+    .await;
+    let events = restarted_backend.events.lock().unwrap().clone();
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, InputEvent::Key { .. } | InputEvent::Button { .. })));
+    restarted.shutdown();
+}
+
+#[tokio::test]
+async fn quick_edge_return_delivers_discrete_input_before_releasing_the_remote_lease() {
+    let p = pair(true).await;
+    let a = p.a.snapshot().local.id;
+    let b = p.b.snapshot().local.id;
+    assert!(p.a.capture(CapturedEvent::Move {
+        x: 1919.,
+        y: 500.,
+        dx: 4.,
+        dy: 0.,
+    }));
+    let input = [
+        InputEvent::Button {
+            button: 0,
+            down: true,
+        },
+        InputEvent::Scroll { x: -0.25, y: 1. },
+        InputEvent::Key {
+            code: 226,
+            down: true,
+        },
+        InputEvent::Key {
+            code: 43,
+            down: true,
+        },
+        InputEvent::Key {
+            code: 43,
+            down: false,
+        },
+        InputEvent::Key {
+            code: 226,
+            down: false,
+        },
+        InputEvent::Button {
+            button: 0,
+            down: false,
+        },
+    ];
+    for event in &input {
+        assert!(p.a.capture(CapturedEvent::Input(event.clone())));
+    }
+    // Return before yielding to the control writer. The whole remote visit
+    // must still arrive in order, even when it was shorter than a network tick.
+    assert!(p.a.capture(CapturedEvent::Move {
+        x: 960.,
+        y: 540.,
+        dx: -10.,
+        dy: 0.,
+    }));
+    assert_eq!(p.a.snapshot().active_device, a);
+    wait(|| p.b.snapshot().active_device == a).await;
+    let events = p.pb.events.lock().unwrap().clone();
+    let discrete: Vec<_> = events
+        .iter()
+        .filter(|event| !matches!(event, InputEvent::Move { .. } | InputEvent::ReleaseAll))
+        .cloned()
+        .collect();
+    assert_eq!(discrete, input);
+    assert!(events.contains(&InputEvent::Move { x: 3., y: 500. }));
+    assert_eq!(events.last(), Some(&InputEvent::ReleaseAll));
+    assert!(p
+        .pa
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|event| !input.contains(event)));
+    assert_ne!(p.a.snapshot().active_device, b);
+}
+
+#[tokio::test]
+async fn zero_motion_at_the_edge_does_not_reuse_an_old_direction() {
+    let p = pair(true).await;
+    assert!(!p.a.capture(CapturedEvent::Move {
+        x: 1800.,
+        y: 500.,
+        dx: 3.,
+        dy: 0.,
+    }));
+    assert!(!p.a.capture(CapturedEvent::Move {
+        x: 1919.,
+        y: 500.,
+        dx: 0.,
+        dy: 0.,
+    }));
+    assert_eq!(p.a.snapshot().active_device, p.a.snapshot().local.id);
+}
+
+#[tokio::test]
+async fn edge_crossing_uses_current_motion_and_the_native_edge_at_mixed_scale() {
+    let p = pair(true).await;
+    let a = p.a.snapshot().local.id;
+    let b = p.b.snapshot().local.id;
+    let mut layout = p.a.snapshot().layout;
+    let remote = layout
+        .iter_mut()
+        .find(|display| display.device_id == b)
+        .unwrap();
+    remote.rect.x = 5760.;
+    let local = layout
+        .iter_mut()
+        .find(|display| display.device_id == a)
+        .unwrap();
+    local.rect.width = 5760.;
+    p.a.set_layout(layout).unwrap();
+    // Motion in the interior must not arm a later, stationary edge sample.
+    assert!(!p.a.capture(CapturedEvent::Move {
+        x: 1800.,
+        y: 500.,
+        dx: 3.,
+        dy: 0.
+    }));
+    assert!(!p.a.capture(CapturedEvent::Move {
+        x: 1919.,
+        y: 500.,
+        dx: 0.,
+        dy: 0.
+    }));
+    assert_eq!(p.a.snapshot().active_device, a);
+    assert!(p.a.capture(CapturedEvent::Move {
+        x: 1919.,
+        y: 500.,
+        dx: 3.,
+        dy: 0.
+    }));
+    assert_eq!(p.a.snapshot().active_device, b);
+    // A duplicate stationary sample after landing must not cause a new crossing.
+    assert!(p.a.capture(CapturedEvent::Move {
+        x: 960.,
+        y: 540.,
+        dx: 0.,
+        dy: 0.
+    }));
+    assert_eq!(p.a.snapshot().active_device, b);
 }
 #[tokio::test]
 async fn emergency_chord_recovers_without_waiting_for_network() {
@@ -1032,7 +1234,14 @@ async fn hop_shortcuts_change_focus_without_typing_the_chord() {
         down: true
     })));
     assert_eq!(p.a.snapshot().active_device, b.local.id);
-    wait(|| !p.pb.events.lock().unwrap().is_empty()).await;
+    wait(|| {
+        p.pb.events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|event| matches!(event, InputEvent::Move { .. }))
+    })
+    .await;
     assert!(!p
         .pb
         .events
@@ -1040,12 +1249,118 @@ async fn hop_shortcuts_change_focus_without_typing_the_chord() {
         .unwrap()
         .iter()
         .any(|e| matches!(e, InputEvent::Key { down: true, .. })));
+    p.pb.events.lock().unwrap().clear();
+    let key = InputEvent::Key {
+        code: 4,
+        down: true,
+    };
+    // Keeping the hop chord down must not swallow another key or repeat the hop.
+    assert!(p.a.capture(CapturedEvent::Input(key.clone())));
+    wait(|| p.pb.events.lock().unwrap().contains(&key)).await;
+    let events = p.pb.events.lock().unwrap().clone();
+    assert_eq!(events, vec![key]);
+    assert!(p.a.capture(CapturedEvent::Input(InputEvent::Key {
+        code: 4,
+        down: false
+    })));
     for code in [30, 226, 224] {
         assert!(p
             .a
             .capture(CapturedEvent::Input(InputEvent::Key { code, down: false })));
     }
     p.a.release();
+}
+
+#[tokio::test]
+async fn ordinary_held_escape_follows_the_cursor_and_its_key_up() {
+    let p = pair(true).await;
+    let down = InputEvent::Key {
+        code: 41,
+        down: true,
+    };
+    let up = InputEvent::Key {
+        code: 41,
+        down: false,
+    };
+    assert!(!p.a.capture(CapturedEvent::Input(down.clone())));
+    assert!(p.a.capture(CapturedEvent::Move {
+        x: 1919.,
+        y: 500.,
+        dx: 4.,
+        dy: 0.
+    }));
+    assert!(p.a.capture(CapturedEvent::Input(up.clone())));
+    wait(|| p.pb.events.lock().unwrap().contains(&up)).await;
+    let events = p.pb.events.lock().unwrap();
+    assert!(
+        events.iter().position(|e| e == &down).unwrap()
+            < events.iter().position(|e| e == &up).unwrap()
+    );
+    assert!(p.pa.events.lock().unwrap().contains(&up));
+}
+
+#[tokio::test]
+async fn local_jump_restores_a_held_drag_once_at_the_selected_display() {
+    let p = pair(true).await;
+    let local = p.a.snapshot().local;
+    let remote = p.b.snapshot().local;
+    p.a.jump_to_display(&remote.id, &remote.displays[0].id)
+        .unwrap();
+    let down = InputEvent::Button {
+        button: 0,
+        down: true,
+    };
+    assert!(p.a.capture(CapturedEvent::Input(down.clone())));
+    p.pa.events.lock().unwrap().clear();
+    p.a.jump_to_display(&local.id, &local.displays[0].id)
+        .unwrap();
+    let events = p.pa.events.lock().unwrap().clone();
+    assert_eq!(
+        events,
+        [
+            InputEvent::ReleaseAll,
+            InputEvent::Move { x: 960., y: 540. },
+            down,
+        ]
+    );
+}
+
+#[tokio::test]
+async fn edge_handoff_releases_a_modifier_from_the_idle_peers_keyboard() {
+    let p = pair(true).await;
+    let local = p.a.snapshot().local;
+    let remote = p.b.snapshot().local;
+    p.a.jump_to_display(&remote.id, &remote.displays[0].id)
+        .unwrap();
+    wait(|| p.b.snapshot().controller_device == local.id).await;
+    p.a.release();
+    wait(|| p.b.snapshot().active_device == local.id).await;
+    let down = InputEvent::Key {
+        code: 225,
+        down: true,
+    };
+    assert!(p.b.capture(CapturedEvent::Input(down.clone())));
+    wait(|| p.pa.events.lock().unwrap().contains(&down)).await;
+    p.pa.events.lock().unwrap().clear();
+    assert!(p.a.capture(CapturedEvent::Move {
+        x: 1919.,
+        y: 500.,
+        dx: 4.,
+        dy: 0.
+    }));
+    assert!(p
+        .pa
+        .events
+        .lock()
+        .unwrap()
+        .contains(&InputEvent::ReleaseAll));
+    wait(|| p.b.snapshot().active_device == remote.id).await;
+    // Its real key-up now belongs to its own desktop. The prior synthetic
+    // key-down has already been cleared from the machine we left.
+    assert!(!p.b.capture(CapturedEvent::Input(InputEvent::Key {
+        code: 225,
+        down: false
+    })));
 }
 
 #[tokio::test]

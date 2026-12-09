@@ -316,20 +316,44 @@ pub fn hid_to_mac(code: u16) -> Option<u16> {
     MAC_KEYS.iter().find(|(_, h)| *h == code).map(|(m, _)| *m)
 }
 
+// Quartz carries both aggregate modifier flags and the IOKit per-side flags.
+#[allow(dead_code)]
+fn mac_modifier_masks(code: u16) -> (u64, u64, u64) {
+    match code {
+        224 => (1 << 18, 0x0001, 0x2000),
+        228 => (1 << 18, 0x2000, 0x0001),
+        225 => (1 << 17, 0x0002, 0x0004),
+        229 => (1 << 17, 0x0004, 0x0002),
+        226 => (1 << 19, 0x0020, 0x0040),
+        230 => (1 << 19, 0x0040, 0x0020),
+        227 => (1 << 20, 0x0008, 0x0010),
+        231 => (1 << 20, 0x0010, 0x0008),
+        _ => (0, 0, 0),
+    }
+}
+
+#[allow(dead_code)]
+pub fn mac_modifier_down(code: u16, flags: u64, was_down: bool) -> bool {
+    if code == 57 {
+        return flags & (1 << 16) != 0;
+    }
+    let (aggregate, side, other) = mac_modifier_masks(code);
+    flags & aggregate != 0
+        && if flags & (side | other) != 0 {
+            flags & side != 0
+        } else {
+            !was_down
+        }
+}
+
 /// Only lock/keypad classification may come from the constructed event. Fn
 /// is not carried by our HID protocol and must not leak into ordinary typing.
 #[allow(dead_code)]
 pub fn mac_remote_flags(source_flags: u64, held: impl IntoIterator<Item = u16>) -> u64 {
     held.into_iter()
         .fold(source_flags & ((1 << 16) | (1 << 21)), |flags, key| {
-            flags
-                | match key {
-                    224 | 228 => 1 << 18,
-                    225 | 229 => 1 << 17,
-                    226 | 230 => 1 << 19,
-                    227 | 231 => 1 << 20,
-                    _ => 0,
-                }
+            let (aggregate, side, _) = mac_modifier_masks(key);
+            flags | aggregate | side
         })
 }
 
@@ -341,12 +365,32 @@ mod tests {
         // Fn/Globe + E invokes the emoji picker. An ordinary remote E must
         // never acquire Fn (or Command/Option) from the receiver's OS state.
         assert_eq!(mac_remote_flags(u64::MAX, []), (1 << 16) | (1 << 21));
-        assert_eq!(mac_remote_flags(1 << 23, [225, 227]), (1 << 17) | (1 << 20));
+        assert_eq!(
+            mac_remote_flags(1 << 23, [225, 227]),
+            (1 << 17) | (1 << 20) | 0x000a
+        );
         assert_eq!(
             mac_remote_flags(0, [224, 228, 226, 230]),
-            (1 << 18) | (1 << 19)
+            (1 << 18) | (1 << 19) | 0x2061
         );
         assert_eq!(mac_remote_flags(0, []), 0);
+    }
+    #[test]
+    fn mac_modifier_release_can_be_the_first_event_after_capture_resumes() {
+        for (code, aggregate, opposite_side) in [
+            (224, 1 << 18, 0x2000),
+            (229, 1 << 17, 0x0002),
+            (226, 1 << 19, 0x0040),
+            (231, 1 << 20, 0x0008),
+        ] {
+            // The family stays down because the other physical key is held.
+            // Capture may have just resumed with an empty per-key history.
+            assert!(!mac_modifier_down(code, aggregate | opposite_side, false));
+            assert!(mac_modifier_down(code, aggregate, false));
+            assert!(!mac_modifier_down(code, aggregate, true));
+        }
+        assert!(!mac_modifier_down(57, 0, false));
+        assert!(mac_modifier_down(57, 1 << 16, true));
     }
     #[test]
     fn physical_scan_wins_over_source_layout() {
