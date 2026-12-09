@@ -111,38 +111,83 @@ pub fn adjacent<'a>(
     dx: f64,
     dy: f64,
 ) -> Option<&'a LayoutDisplay> {
+    crossing(layout.iter(), from, (x, y), (dx, dy), (1., 1.)).map(|(display, _)| display)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Edge {
+    Right,
+    Left,
+    Bottom,
+    Top,
+}
+
+impl Edge {
+    pub(crate) fn landing(self, to: &Rect, x: f64, y: f64) -> (f64, f64) {
+        let inset = 3.;
+        to.clamp(
+            match self {
+                Self::Right => to.x + inset,
+                Self::Left => to.x + to.width - 1. - inset,
+                _ => x,
+            },
+            match self {
+                Self::Bottom => to.y + inset,
+                Self::Top => to.y + to.height - 1. - inset,
+                _ => y,
+            },
+        )
+    }
+}
+
+pub(crate) fn crossing<'a>(
+    candidates: impl Iterator<Item = &'a LayoutDisplay>,
+    from: &LayoutDisplay,
+    (x, y): (f64, f64),
+    (dx, dy): (f64, f64),
+    (pixel_x, pixel_y): (f64, f64),
+) -> Option<(&'a LayoutDisplay, Edge)> {
     if ![x, y, dx, dy].iter().all(|v| v.is_finite()) {
         return None;
     }
-    layout
-        .iter()
+    candidates
         .filter(|d| {
             !d.hidden && !(d.device_id == from.device_id && d.display_id == from.display_id)
         })
-        .find(|d| {
+        .find_map(|d| {
             let a = &from.rect;
             let b = &d.rect;
             let eps = 2.0;
-            (dx > 0.0
-                && x >= a.x + a.width - 2.0
+            let within_y = y >= b.y && y < b.y + b.height;
+            let within_x = x >= b.x && x < b.x + b.width;
+            let edge = if dx > 0.
+                && x >= a.x + a.width - 2. * pixel_x
                 && (b.x - (a.x + a.width)).abs() <= eps
-                && y >= b.y
-                && y < b.y + b.height)
-                || (dx < 0.0
-                    && x <= a.x + 1.0
-                    && (a.x - (b.x + b.width)).abs() <= eps
-                    && y >= b.y
-                    && y < b.y + b.height)
-                || (dy > 0.0
-                    && y >= a.y + a.height - 2.0
-                    && (b.y - (a.y + a.height)).abs() <= eps
-                    && x >= b.x
-                    && x < b.x + b.width)
-                || (dy < 0.0
-                    && y <= a.y + 1.0
-                    && (a.y - (b.y + b.height)).abs() <= eps
-                    && x >= b.x
-                    && x < b.x + b.width)
+                && within_y
+            {
+                Edge::Right
+            } else if dx < 0.
+                && x <= a.x + pixel_x
+                && (a.x - (b.x + b.width)).abs() <= eps
+                && within_y
+            {
+                Edge::Left
+            } else if dy > 0.
+                && y >= a.y + a.height - 2. * pixel_y
+                && (b.y - (a.y + a.height)).abs() <= eps
+                && within_x
+            {
+                Edge::Bottom
+            } else if dy < 0.
+                && y <= a.y + pixel_y
+                && (a.y - (b.y + b.height)).abs() <= eps
+                && within_x
+            {
+                Edge::Top
+            } else {
+                return None;
+            };
+            Some((d, edge))
         })
 }
 pub fn to_native(layout: &Rect, native: &Rect, x: f64, y: f64) -> (f64, f64) {

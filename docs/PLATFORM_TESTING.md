@@ -4,6 +4,9 @@ Use two computers on a private test network. Start with harmless documents and
 text. Keep each local mouse available and learn Ctrl+Alt+Escape before testing.
 An installer build is not evidence that input behavior has passed this checklist.
 
+Run the input checks first on a Windows pair and a Mac pair. Repeat with each
+machine as the controller, using the same app revision on both machines.
+
 1. Install/open on Windows 10+ and macOS 12+, Intel/Apple Silicon as available.
    Grant macOS Accessibility and Input Monitoring; allow Local Network access.
    Restart after permission changes. Allow TCP 24810 and mDNS UDP 5353 on the
@@ -27,12 +30,21 @@ An installer build is not evidence that input behavior has passed this checklist
    layouts, scroll direction, mouse buttons, dragging text, and held shortcuts
    across boundaries. Test Command/Control translation on and off. Vendor/media
    keys and AltGr layouts need additional coverage.
+   On each same-OS pair, perform a click and scroll just before quickly crossing
+   home. Check that both reach the destination and that the landing preserves
+   the position along the edge. Hold a text drag and a modifier across a handoff,
+   then release each. Include Alt+Tab on Windows and Command+Tab on macOS with a
+   visible application on both machines so unintended local shortcuts are evident.
+   After parking the idle peer's cursor, reclaim it with its own mouse or trackpad
+   and check the first movement or click starts at its previous position.
 5. Pull Ethernet/disable Wi-Fi while controlling the other computer. Both sides
    must release synthetic held keys; source input must return within the watchdog
    window. Repeat during a held click and held modifier. Test emergency chord,
    source sleep, target sleep, app Quit, and receiver local-input takeover. Test Mac
    Secure Keyboard Entry and Windows lock/UAC transitions; sharing must suspend,
    held input must release, and paired connections should recover after return.
+   Reconnect to the same paired computer and cross again without changing the
+   saved arrangement. Check the new session has no held input from the old one.
    This does not grant control of Windows secure desktop or synchronize locks.
 6. Copy plain text, Unicode, HTML from a rich editor, and images in both
    directions. Disable each sharing type and check it stops. Clipboard data above
