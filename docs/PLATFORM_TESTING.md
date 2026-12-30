@@ -11,6 +11,9 @@ machine as the controller, using the same app revision on both machines.
    Grant macOS Accessibility and Input Monitoring; allow Local Network access.
    Restart after permission changes. Allow TCP 24810 and mDNS UDP 5353 on the
    private firewall profile. Do not run two app/CLI engines on the same port.
+   Occupy the port with another program, start the app, and confirm the startup
+   screen offers another port and that paired computers reconnect afterwards.
+   `hopping-cursor send` listens on no port and may run beside the open app.
    Verify the Mac app bundle with `codesign --verify --deep --strict --verbose=2`.
    Ad hoc builds may need their permission entry refreshed after rebuilding;
    confirm capture/injection in Diagnostics rather than relying on switches alone.

@@ -112,7 +112,9 @@ async fn main() -> Result<()> {
             service.shutdown();
         }
         Command::Send { peer, path } => {
-            let service = Service::start(dir, Some(0), platform::native()).await?;
+            let service =
+                Service::start_sender(dir, platform::native(), hop_core::StartOptions::default())
+                    .await?;
             let result = service.send_file(&peer, path).await;
             service.shutdown();
             result?;

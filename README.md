@@ -88,7 +88,7 @@ For the complete feature inventory, see [feature parity](replica/features.csv) a
 | **macOS** | macOS 12 or later, Intel or Apple Silicon, Xcode Command Line Tools |
 | **Both** | Node.js 22+, a stable Rust toolchain, and two computers reachable on the same private local network |
 
-The app must run **on both computers**. Allow it through your local firewalls. Discovery uses mDNS (UDP 5353); the default application connection uses TCP **24810**. No router port forwarding or internet relay is required. Guest Wi-Fi/client isolation can prevent discovery and connection.
+The app must run **on both computers**. Allow it through your local firewalls. Discovery uses mDNS (UDP 5353); the default application connection uses TCP **24810**. No router port forwarding or internet relay is required. Guest Wi-Fi/client isolation can prevent discovery and connection. If another program already uses the port, the startup screen lets you choose a different one; allow that port through the firewall too.
 
 For full platform prerequisites, see [Building test installers](docs/BUILDING.md).
 

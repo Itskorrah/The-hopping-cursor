@@ -40,8 +40,73 @@ pub(crate) struct State {
     edge: Option<(String, String, topology::Edge, Instant)>,
     buttons: BTreeSet<u8>,
     pub clipboard_hash: Vec<u8>,
+    /// Peers still owed the current clipboard, each on its own schedule.
+    clipboard_retries: BTreeMap<String, ClipboardRetry>,
+    /// Peers that recently declined input; edges stay local for a moment.
+    refused: BTreeMap<String, Instant>,
+    /// When an unapproved computer was last seen, to replace the stalest.
+    candidate_seen: BTreeMap<String, Instant>,
+}
+struct ClipboardRetry {
+    hash: Vec<u8>,
+    failures: u32,
+    /// None while an attempt is in flight.
+    due: Option<Instant>,
+}
+const MAX_PEERS: usize = 64;
+/// One machine must not be able to fill the list with throwaway identities.
+const MAX_CANDIDATES_PER_ADDRESS: usize = 4;
+const REFUSED_EDGE_COOLDOWN: Duration = Duration::from_secs(3);
+fn clipboard_backoff(failures: u32) -> Duration {
+    Duration::from_secs(1 << failures.saturating_sub(1).min(6)).min(Duration::from_secs(60))
+}
+fn endpoint_ip(address: &str) -> Option<IpAddr> {
+    address.parse::<SocketAddr>().ok().map(|a| a.ip())
 }
 impl State {
+    /// Make room for a computer, replacing only stale unapproved candidates.
+    fn admit_peer(&mut self, id: &str, address: &str) -> Result<()> {
+        if !self.peers.contains_key(id) {
+            let ip = endpoint_ip(address);
+            let mut candidates: Vec<_> = self
+                .peers
+                .iter()
+                .filter(|(_, p)| !p.trusted && !p.connected)
+                .map(|(id, p)| {
+                    let same = ip.is_some() && endpoint_ip(&p.address) == ip;
+                    (self.candidate_seen.get(id).copied(), id.clone(), same)
+                })
+                .collect();
+            candidates.sort();
+            let crowded = candidates.iter().filter(|c| c.2).count() >= MAX_CANDIDATES_PER_ADDRESS;
+            if crowded || self.peers.len() >= MAX_PEERS {
+                let stale = candidates
+                    .into_iter()
+                    .find(|c| c.2 || !crowded)
+                    .context("Too many paired computers")?
+                    .1;
+                self.peers.remove(&stale);
+                self.discovered.remove(&stale);
+                self.candidate_seen.remove(&stale);
+            }
+        }
+        self.candidate_seen.insert(id.into(), Instant::now());
+        Ok(())
+    }
+    /// Connected peers whose failed clipboard delivery should be tried again.
+    fn clipboard_due(&mut self) -> Vec<String> {
+        let current = &self.clipboard_hash;
+        self.clipboard_retries.retain(|_, r| r.hash == *current);
+        let now = Instant::now();
+        self.clipboard_retries
+            .iter()
+            .filter(|(id, r)| {
+                r.due.is_some_and(|due| due <= now)
+                    && self.peers.get(*id).is_some_and(|p| p.connected)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
     fn held_keys(&self) -> impl Iterator<Item = u16> + '_ {
         // Restore modifier state before replaying ordinary keys in a held chord.
         self.pressed
@@ -112,6 +177,21 @@ impl Default for StartOptions {
         }
     }
 }
+/// The listening port cannot be used; choosing another one lets startup continue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PortUnavailable {
+    pub port: u16,
+}
+impl std::fmt::Display for PortUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "TCP port {} is already in use or reserved on this computer",
+            self.port
+        )
+    }
+}
+impl std::error::Error for PortUnavailable {}
 pub struct Service {
     pub(crate) identity: Identity,
     pub(crate) config: Mutex<Config>,
@@ -128,7 +208,6 @@ pub struct Service {
     pub(crate) file_clipboard_hash: Mutex<Vec<u8>>,
     pub(crate) file_batches: Mutex<BTreeMap<String, crate::transfer::FileBatch>>,
     pub(crate) incoming_transfers: Mutex<BTreeSet<String>>,
-    clipboard_retry: AtomicBool,
     pub(crate) session_available: AtomicBool,
     input_available: AtomicBool,
     capture_started: AtomicBool,
@@ -161,23 +240,54 @@ impl Service {
         backend: Arc<dyn Platform>,
         options: StartOptions,
     ) -> Result<Arc<Self>> {
+        Self::start_engine(dir, port_override, backend, options, false).await
+    }
+    /// A short-lived engine that only sends files. It may run beside the desktop
+    /// app: it captures no input, accepts no connections, saves no settings or
+    /// peer details, and introduces itself with the app's own port.
+    pub async fn start_sender(
+        dir: PathBuf,
+        backend: Arc<dyn Platform>,
+        options: StartOptions,
+    ) -> Result<Arc<Self>> {
+        Self::start_engine(dir, None, backend, options, true).await
+    }
+    async fn start_engine(
+        dir: PathBuf,
+        port_override: Option<u16>,
+        backend: Arc<dyn Platform>,
+        options: StartOptions,
+        sender: bool,
+    ) -> Result<Arc<Self>> {
         let mut config = if options.protect_identity {
             config::load_native(&dir)?
         } else {
             config::load(&dir)?
         };
         let identity = Identity::from_config(&config)?;
-        let listener = TcpListener::bind((
-            if options.loopback_only {
+        let port = port_override.unwrap_or(config.settings.port);
+        let listener = if sender {
+            None
+        } else {
+            let host = if options.loopback_only {
                 "127.0.0.1"
             } else {
                 "0.0.0.0"
-            },
-            port_override.unwrap_or(config.settings.port),
-        ))
-        .await
-        .context("Could not listen: port already in use or firewall denied access")?;
-        let listening_port = listener.local_addr()?.port();
+            };
+            Some(TcpListener::bind((host, port)).await.map_err(|error| {
+                match error.kind() {
+                    // Windows reports a reserved or exclusively held port as denied.
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied => {
+                        anyhow::Error::new(PortUnavailable { port })
+                    }
+                    _ => anyhow::Error::new(error).context("Could not listen for connections"),
+                }
+            })?)
+        };
+        let listening_port = match &listener {
+            Some(listener) => listener.local_addr()?.port(),
+            None => port,
+        };
         let displays = backend.displays()?;
         anyhow::ensure!(!displays.is_empty(), "No displays found");
         let local = Device {
@@ -188,7 +298,9 @@ impl Service {
         };
         migrate_display_ids(&mut config, &local.id, &backend.display_id_aliases()?);
         topology::reconcile_device(&mut config.layout, &local);
-        config::save(&dir, &config)?;
+        if !sender {
+            config::save(&dir, &config)?;
+        }
         let (stop, _) = watch::channel(false);
         let (metadata_changed, _) = watch::channel(0);
         let primary = local
@@ -252,6 +364,9 @@ impl Service {
                 edge: None,
                 buttons: BTreeSet::new(),
                 clipboard_hash: vec![],
+                clipboard_retries: BTreeMap::new(),
+                refused: BTreeMap::new(),
+                candidate_seen: BTreeMap::new(),
             }),
             backend,
             channels: Mutex::new(BTreeMap::new()),
@@ -261,7 +376,6 @@ impl Service {
             outgoing_bulk: tokio::sync::Semaphore::new(4),
             incoming_bulk: tokio::sync::Semaphore::new(4),
             incoming_transfers: Mutex::new(BTreeSet::new()),
-            clipboard_retry: AtomicBool::new(false),
             file_clipboard_hash: Mutex::new(Vec::new()),
             file_batches: Mutex::new(BTreeMap::new()),
             session_available: AtomicBool::new(session_available),
@@ -282,6 +396,9 @@ impl Service {
             listening_port,
             metadata_changed,
         });
+        let Some(listener) = listener else {
+            return Ok(this);
+        };
         let weak = Arc::downgrade(&this);
         if let Err(e) = this.backend.start_capture(Arc::new(move |event| {
             weak.upgrade().is_some_and(|s| s.capture(event))
@@ -1077,10 +1194,7 @@ impl Service {
         anyhow::ensure!(remote_purpose == purpose, "Connection purpose mismatch");
         {
             let mut s = self.state.lock().unwrap();
-            anyhow::ensure!(
-                s.peers.len() < 64 || s.peers.contains_key(&id),
-                "Too many nearby computers; restart to clear stale candidates"
-            );
+            s.admit_peer(&id, &address.to_string())?;
             let previous = s.peers.get(&id);
             let connected = previous.is_some_and(|p| p.connected);
             let latency_ms = previous.and_then(|p| p.latency_ms);
@@ -1203,10 +1317,7 @@ impl Service {
         let remembered = SocketAddr::new(address.ip(), port).to_string();
         {
             let mut s = self.state.lock().unwrap();
-            anyhow::ensure!(
-                s.peers.len() < 64 || s.peers.contains_key(&id),
-                "Too many nearby computers; restart to clear stale candidates"
-            );
+            s.admit_peer(&id, &remembered)?;
             let previous = s.peers.get(&id);
             let addr = if purpose == "data" {
                 previous.map(|p| p.address.clone()).unwrap_or(remembered)
@@ -1547,7 +1658,10 @@ impl Service {
                 }
             }
             Message::LayoutOffer { layout } => {
-                anyhow::ensure!(allowed, "Input sharing disabled");
+                if !allowed {
+                    self.note("Ignored a screen arrangement while input sharing is off".into());
+                    return Ok(());
+                }
                 topology::validate(&layout)?;
                 let st = self.state.lock().unwrap();
                 anyhow::ensure!(
@@ -1590,6 +1704,25 @@ impl Service {
                             .is_some_and(|p| p.connected && p.trusted),
                     "Unknown cursor destination"
                 );
+                if device_id == st.local.id && st.active.as_ref().is_some_and(|a| a.peer == id) {
+                    let name = st.peers.get(id).map(|p| p.device.name.clone());
+                    st.refused.insert(id.into(), Instant::now());
+                    drop(st);
+                    self.release();
+                    self.note(format!(
+                        "{} is not accepting input; it may be paused",
+                        name.unwrap_or_else(|| "The other computer".into())
+                    ));
+                    return Ok(());
+                }
+                // Keys pressed here before the cursor left are down in this OS.
+                // Their key-up will follow the cursor, so release them now.
+                let stranded: Vec<_> =
+                    if device_id != st.local.id && st.away.is_none() && st.active.is_none() {
+                        st.held_keys().collect()
+                    } else {
+                        vec![]
+                    };
                 let old_active = st.active.take();
                 let keep_inbound = device_id == st.local.id && st.inbound.as_deref() == Some(id);
                 let old_inbound = if keep_inbound {
@@ -1608,6 +1741,7 @@ impl Service {
                 if departing || old_active.is_some() || old_inbound.is_some() {
                     self.backend.inject(&InputEvent::ReleaseAll)?;
                 }
+                self.release_physical_on_source((stranded, vec![]));
                 for previous in old_active.map(|a| a.peer).into_iter().chain(old_inbound) {
                     if previous != id {
                         self.send(&previous, Message::Leave);
@@ -1616,7 +1750,20 @@ impl Service {
                 self.sync_forwarding()?;
             }
             Message::Enter { display_id, x, y } => {
-                anyhow::ensure!(allowed, "Input sharing disabled for this computer");
+                if !allowed {
+                    // Declining input must not end clipboard and file sharing.
+                    // Naming the sender as the destination hands the cursor back.
+                    anyhow::ensure!(
+                        self.send(
+                            id,
+                            Message::CursorFocus {
+                                device_id: id.into(),
+                            },
+                        ),
+                        "Could not decline input"
+                    );
+                    return Ok(());
+                }
                 let valid = {
                     let s = self.state.lock().unwrap();
                     s.local
@@ -1907,6 +2054,9 @@ impl Service {
                         } else {
                             s.peers.get(&next.device_id).is_some_and(|p| p.connected)
                                 && c.peers.get(&next.device_id).is_some_and(|p| *p)
+                                && s.refused
+                                    .get(&next.device_id)
+                                    .is_none_or(|at| at.elapsed() > REFUSED_EDGE_COOLDOWN)
                         }
                     });
                     topology::crossing(candidates, &from, (wx, wy), (dx, dy), pixel)
@@ -2183,7 +2333,7 @@ impl Service {
         }
         let trusted = self.config.lock().unwrap().peers.contains_key(id);
         let mut state = self.state.lock().unwrap();
-        if state.peers.len() >= 64 && !state.peers.contains_key(id) {
+        if state.admit_peer(id, &addresses[0]).is_err() {
             return;
         }
         state.discovered.insert(id.into(), addresses.clone());
@@ -2213,6 +2363,19 @@ impl Service {
                     last_error: None,
                 },
             );
+        }
+    }
+    /// Forget an unpaired computer that only discovery ever told us about.
+    fn departed_peer(&self, id: &str) {
+        let mut state = self.state.lock().unwrap();
+        state.discovered.remove(id);
+        if state
+            .peers
+            .get(id)
+            .is_some_and(|p| !p.trusted && !p.connected && p.public_key.is_none())
+        {
+            state.peers.remove(id);
+            state.candidate_seen.remove(id);
         }
     }
     fn start_reconnect(self: &Arc<Self>) {
@@ -2305,11 +2468,68 @@ impl Service {
                             .map(|ip| SocketAddr::new(*ip, info.get_port()).to_string()).collect::<Vec<_>>();
                         addresses.sort(); addresses.truncate(8);
                         s.discovered_peer(id, info.get_property_val_str("name").unwrap_or("Nearby computer"), info.get_property_val_str("platform").unwrap_or("unknown"), addresses);
-                    },Ok(_)=>{},Err(_)=>break,
+                    },Ok(mdns_sd::ServiceEvent::ServiceRemoved(_, name))=>s.departed_peer(name.split('.').next().unwrap_or("")),
+                    Ok(_)=>{},Err(_)=>break,
                 }}
             }
             let _ = daemon.shutdown();
         });
+    }
+    /// New content goes to every permitted peer; unchanged content only to the
+    /// peers still owed it. A peer that declines never causes others to resend.
+    fn clipboard_targets(&self, hash: &[u8], due: Vec<String>) -> Vec<String> {
+        let c = self.config.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
+        let allowed = |id: &String| c.peers.get(id).is_some_and(|p| p.allow_clipboard);
+        if st.clipboard_hash != hash {
+            st.clipboard_hash = hash.to_vec();
+            st.clipboard_retries.clear();
+            return st
+                .peers
+                .iter()
+                .filter(|(id, p)| p.connected && allowed(id))
+                .map(|(id, _)| id.clone())
+                .collect();
+        }
+        due.into_iter()
+            .filter(|id| {
+                let Some(retry) = st.clipboard_retries.get_mut(id) else {
+                    return false;
+                };
+                if !allowed(id) || retry.hash != hash {
+                    st.clipboard_retries.remove(id);
+                    return false;
+                }
+                retry.due = None;
+                true
+            })
+            .collect()
+    }
+    fn clipboard_sent(&self, id: &str, hash: &[u8], result: Result<()>) {
+        let mut st = self.state.lock().unwrap();
+        // A newer clipboard has its own deliveries; ignore a late old result.
+        if st.clipboard_hash != hash {
+            return;
+        }
+        let Err(error) = result else {
+            st.clipboard_retries.remove(id);
+            return;
+        };
+        let retry = st
+            .clipboard_retries
+            .entry(id.into())
+            .or_insert_with(|| ClipboardRetry {
+                hash: hash.to_vec(),
+                failures: 0,
+                due: None,
+            });
+        retry.failures += 1;
+        retry.due = Some(Instant::now() + clipboard_backoff(retry.failures));
+        let first = retry.failures == 1;
+        drop(st);
+        if first {
+            self.note(format!("Clipboard transfer: {error}"));
+        }
     }
     fn start_clipboard(self: &Arc<Self>) {
         let s = self.clone();
@@ -2323,8 +2543,8 @@ impl Service {
             loop {
                 tokio::select! {_=stop.changed()=>break,_=tick.tick()=>{
                     let settings=s.config.lock().unwrap().settings.clone();if settings.paused||!s.session_available.load(Ordering::SeqCst)||!(settings.clipboard_text||settings.clipboard_html||settings.clipboard_images||settings.clipboard_files){continue;}
-                    if s.clipboard_retry.swap(false, Ordering::SeqCst) { last_revision = None; }
-                    let revision=s.backend.clipboard_revision().map(|n|(n,settings.clipboard_text,settings.clipboard_html,settings.clipboard_images,settings.clipboard_files));if revision.is_some()&&revision==last_revision{continue;}
+                    let due=s.state.lock().unwrap().clipboard_due();
+                    let revision=s.backend.clipboard_revision().map(|n|(n,settings.clipboard_text,settings.clipboard_html,settings.clipboard_images,settings.clipboard_files));if revision.is_some()&&revision==last_revision&&due.is_empty(){continue;}
                     if settings.clipboard_files {
                         let backend=s.backend.clone();
                         if let Ok(Ok(mut paths))=tokio::task::spawn_blocking(move||backend.read_file_clipboard()).await {
@@ -2337,18 +2557,14 @@ impl Service {
                                     for peer in peers {let service=s.clone();let paths=paths.clone();tokio::spawn(async move {if service.send_file_clipboard(&peer,paths).await.is_err(){service.note("Copied files could not be shared. Check transfer consent, file limits and use regular files.".into());}});}
                                 }
                                 last_revision=revision;
+                                s.state.lock().unwrap().clipboard_retries.clear();
                                 continue;
                             }
                         }
                     }
-                    let backend=s.backend.clone();let parts=match tokio::task::spawn_blocking(move||backend.read_clipboard()).await{Ok(Ok(p))=>filter_clipboard(p,&settings),_=>continue};last_revision=revision;if parts.is_empty(){continue;}
+                    let backend=s.backend.clone();let parts=match tokio::task::spawn_blocking(move||backend.read_clipboard()).await{Ok(Ok(p))=>filter_clipboard(p,&settings),_=>continue};last_revision=revision;if parts.is_empty(){s.state.lock().unwrap().clipboard_retries.clear();continue;}
                     let Ok(data)=serde_json::to_vec(&parts)else{continue;};if data.len()>8*1024*1024{continue;}let hash=Sha256::digest(&data).to_vec();
-                    let changed={let mut st=s.state.lock().unwrap();if st.clipboard_hash==hash{false}else{st.clipboard_hash=hash.clone();true}};if !changed{continue;}
-                    let peers={let c=s.config.lock().unwrap();let st=s.state.lock().unwrap();st.peers.iter().filter(|(id,p)|p.connected&&c.peers.get(*id).is_some_and(|p|p.allow_clipboard)).map(|(id,_)|id.clone()).collect::<Vec<_>>()};
-                    for id in peers{let s=s.clone();let data=data.clone();let hash=hash.clone();tokio::spawn(async move{if let Err(e)=s.send_clipboard(&id,data).await{
-                        let mut state=s.state.lock().unwrap();if state.clipboard_hash==hash{state.clipboard_hash.clear();}drop(state);
-                        s.clipboard_retry.store(true,Ordering::SeqCst);s.note(format!("Clipboard transfer: {e}"));
-                    }});}
+                    for id in s.clipboard_targets(&hash,due){let s=s.clone();let data=data.clone();let hash=hash.clone();tokio::spawn(async move{let result=s.send_clipboard(&id,data).await;s.clipboard_sent(&id,&hash,result);});}
                 }}
             }
         });

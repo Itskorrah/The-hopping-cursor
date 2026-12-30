@@ -150,6 +150,7 @@ export default function App() {
   const [appearance, setAppearance] = useState(readAppearance);
   const [changingSharing, setChangingSharing] = useState(false);
   const heading = useRef<HTMLHeadingElement>(null);
+  const [busyPort, setBusyPort] = useState<number | null>(null);
   const [failure, setFailure] = useState(""),
     [toast, setToast] = useState(""),
     [pair, setPair] = useState<Peer | null>(null),
@@ -190,7 +191,13 @@ export default function App() {
       }
       return next;
     } catch (e) {
-      if (request === snapshotRequest.current) setFailure(String(e));
+      const port = native
+        ? await call<number | null>("busy_port").catch(() => null)
+        : null;
+      if (request === snapshotRequest.current) {
+        setFailure(String(e));
+        setBusyPort(port);
+      }
       return null;
     }
   }, []);
@@ -362,7 +369,13 @@ export default function App() {
         <p role={failure ? "alert" : "status"}>
           {failure || "Starting your local workspace…"}
         </p>
-        {failure && <button onClick={() => void refresh()}>Check again</button>}
+        {busyPort !== null ? (
+          <PortForm busy={busyPort} started={refresh} />
+        ) : (
+          failure && (
+            <button onClick={() => void refresh()}>Check again</button>
+          )
+        )}
         {native && (
           <button onClick={() => void call("quit_app")}>
             Quit application
@@ -1543,6 +1556,65 @@ export default function App() {
         </Dialog>
       )}
     </div>
+  );
+}
+function PortForm({
+  busy,
+  started,
+}: {
+  busy: number;
+  started: () => Promise<unknown>;
+}) {
+  const [port, setPort] = useState(String(busy)),
+    [error, setError] = useState(""),
+    [starting, setStarting] = useState(false);
+  const submit = async (event: React.FormEvent) => {
+    event.preventDefault();
+    const value = Number(port);
+    if (!Number.isInteger(value) || value <= 1024 || value > 65535) {
+      setError("Enter a port from 1025 to 65535.");
+      return;
+    }
+    setError("");
+    setStarting(true);
+    try {
+      await call("start_on_port", { port: value });
+      await started();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setStarting(false);
+    }
+  };
+  return (
+    <form className="port-form" onSubmit={(event) => void submit(event)}>
+      <label htmlFor="listening-port">Port for this computer</label>
+      <input
+        id="listening-port"
+        inputMode="numeric"
+        autoComplete="off"
+        value={port}
+        onChange={(e) => {
+          setError("");
+          setPort(e.target.value);
+        }}
+        aria-describedby={error ? "port-error" : "port-hint"}
+        aria-invalid={error ? true : undefined}
+      />
+      <button disabled={starting}>
+        {starting ? "Starting…" : "Start with this port"}
+      </button>
+      {error ? (
+        <p id="port-error" role="alert">
+          {error}
+        </p>
+      ) : (
+        <p id="port-hint">
+          Allow the port you choose through your firewall. Paired computers
+          look for the new port automatically.
+        </p>
+      )}
+    </form>
   );
 }
 function ComputerRow({

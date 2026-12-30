@@ -1166,6 +1166,18 @@ progress {
 .startup button:hover {
   background: var(--accent-soft);
 }
+.port-form {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+}
+.port-form label {
+  font-weight: 600;
+}
+.port-form input {
+  width: 120px;
+  text-align: center;
+}
 @keyframes reveal {
   from {
     opacity: 0;

@@ -94,6 +94,13 @@ pub fn load(dir: &Path) -> Result<Config> {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     let path = dir.join("config.json");
+    // Versions up to 0.1.6 moved the live file aside while saving on Windows.
+    // If that was interrupted, this copy still holds the paired identity.
+    let previous = dir.join("config.previous");
+    if !path.exists() && previous.exists() {
+        fs::rename(&previous, &path)
+            .context("Could not restore the configuration left by an interrupted save")?;
+    }
     if path.exists() {
         let mut config: Config = serde_json::from_slice(&fs::read(path)?)?;
         if let Some(protected) = &config.protected_identity {
@@ -168,6 +175,12 @@ fn protect_with(
     save(dir, &config)?;
     Ok(config)
 }
+/// Choose another listening port while the engine is stopped.
+pub fn set_port(dir: &Path, port: u16) -> Result<()> {
+    let mut config = load(dir)?;
+    config.settings.port = port;
+    save(dir, &config)
+}
 pub fn save(dir: &Path, config: &Config) -> Result<()> {
     config.settings.validate()?;
     let tmp = dir.join(format!("config-{}.tmp", uuid::Uuid::new_v4()));
@@ -189,29 +202,17 @@ pub fn save(dir: &Path, config: &Config) -> Result<()> {
     f.write_all(&serde_json::to_vec_pretty(&disk)?)?;
     f.sync_all()?;
     drop(f);
-    // Windows rename cannot replace an existing file; use backup rollback there.
-    #[cfg(windows)]
-    {
-        let dst = dir.join("config.json");
-        let backup = dir.join("config.previous");
-        if dst.exists() {
-            if backup.exists() {
-                fs::remove_file(&backup)?;
-            }
-            fs::rename(&dst, &backup)?;
-        }
-        if let Err(e) = fs::rename(&tmp, &dst) {
-            if backup.exists() {
-                let _ = fs::rename(&backup, &dst);
-            }
-            return Err(e.into());
-        }
-        if backup.exists() {
-            fs::remove_file(backup)?;
-        }
+    // std's rename replaces the destination atomically on every platform, so
+    // an interruption leaves either the old or the new file, never neither.
+    if let Err(error) = fs::rename(&tmp, dir.join("config.json")) {
+        let _ = fs::remove_file(&tmp);
+        return Err(error).context("Could not save the configuration");
     }
-    #[cfg(not(windows))]
-    fs::rename(tmp, dir.join("config.json"))?;
+    // A stale copy could restore old peers, or a key kept before OS protection.
+    let previous = dir.join("config.previous");
+    if previous.exists() {
+        fs::remove_file(previous)?;
+    }
     Ok(())
 }
 

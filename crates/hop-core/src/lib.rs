@@ -8,4 +8,4 @@ mod service;
 pub mod topology;
 mod transfer;
 pub use model::*;
-pub use service::{Service, StartOptions};
+pub use service::{PortUnavailable, Service, StartOptions};

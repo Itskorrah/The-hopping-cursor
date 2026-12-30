@@ -145,3 +145,33 @@ payload or event history. Current-connection queue statistics reset on replaceme
 scroll stage counts reset on process restart. Injected filters, owner/permission
 validation, pinned encryption, file consent and emergency priority remain intact.
 See TEST_0.1.5.md for scope, repeat commands and physical acceptance limits.
+
+## Resilience and dependency review — 2026-12-30
+
+A computer that declines input (permission off, paused, or session unavailable)
+now returns the cursor to the sender instead of ending the encrypted session.
+Nothing is injected and clipboard/file permissions are unaffected. Clipboard
+delivery is retried per computer with increasing delays, so one that declines
+cannot cause repeated writes on the others.
+
+The nearby list still holds at most 64 computers, with at most four unapproved
+identities per address. A newcomer replaces the least recently seen unapproved
+one; paired or connected computers are never replaced. This bounds memory and
+stops stale entries blocking pairing. It does not authenticate discovery: a host
+that keeps forging addresses can still crowd the list. Connect by address then.
+
+Configuration is replaced in one atomic rename. A `config.previous` left by an
+interrupted 0.1.6 or earlier save on Windows is restored instead of creating a
+new identity, and otherwise removed after the next save.
+
+The development server listens on localhost only. It previously listened on all
+interfaces with a Vite version affected by GHSA-p4f5-76q4-ffq7. Packaged apps do
+not include it. `npm audit` reports zero vulnerabilities after updating Vite to
+6.4.6 and semver to 6.3.2.
+
+The earlier zero-vulnerability Cargo statements no longer describe the current
+advisory database. Advisories now also list the locked `snow` 0.9.6
+(RUSTSEC-2026-0626), `serde_json` 1.0.151 (RUSTSEC-2026-0650), `curve25519-dalek`
+4.1.3 (RUSTSEC-2026-0620) and `tokio` 1.53.2 (RUSTSEC-2026-0386). Reading this
+application's usage found no reachable case, but that is not proof; updating
+these crates remains outstanding.

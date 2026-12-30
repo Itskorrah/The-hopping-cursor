@@ -344,3 +344,53 @@ bug reproductions. See docs/PLATFORM_TESTING.md.
 - Status: local weaknesses corrected and regression-tested; **physical single-
   cursor acceptance pending**. See docs/TEST_0.1.6.md. Ownership status and the
   unsupported CGCursorIsVisible query are not visual proof.
+
+## Audit fixes — 2026-12-30
+
+Reproduced with simulated input over loopback unless noted. Regressions are in
+`crates/hop-core/tests/resilience.rs`, `apps/desktop/e2e/startup.spec.ts` and the
+desktop crate. No physical two-computer or macOS run was made for these fixes.
+
+### BUG-025: One declining computer makes every clipboard resend
+
+- Severity: S1. One copy caused 14 writes on a third computer in 10 seconds.
+- Fix: per-computer retries with increasing delays; others are not resent.
+
+### BUG-026: Interrupted Windows save loses the pairing identity
+
+- Severity: S1. `config.json` was moved aside during each save, and the leftover
+  copy was ignored and later deleted.
+- Fix: one atomic replacement; a leftover `config.previous` is restored.
+
+### BUG-027: Declined input disconnects the computer
+
+- Severity: S2. Covers input permission off, pause and arrangement offers.
+- Fix: the cursor returns to the sender, that edge stays local for three seconds
+  and the encrypted session continues.
+
+### BUG-028: Keys held on an idle computer stay held after the cursor leaves
+
+- Severity: S2.
+- Fix: release those physical keys locally when another computer takes the cursor.
+
+### BUG-029: Development server reachable from the network
+
+- Severity: S1 for contributors; packaged apps unaffected. Exploit not attempted.
+- Fix: localhost only, with Vite updated to 6.4.6.
+
+### BUG-030: Command-line send replaces the app's remembered port
+
+- Severity: S2.
+- Fix: a send-only engine without listener, input capture or saved peer changes.
+
+### BUG-031: Unapproved computers block new pairings until restart
+
+- Severity: S2.
+- Fix: replace the stalest unapproved entry, limit entries per address and honour
+  discovery departures. Paired computers are never replaced.
+
+### BUG-032: A busy port leaves the app unable to start
+
+- Severity: S2. Found by reading the code; the message pointed to a system
+  approval dialog.
+- Fix: the startup screen names the port and can save and start on another.

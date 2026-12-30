@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite --host 0.0.0.0 --port 1420 --strictPort",
+    "dev": "vite",
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b",
     "tauri": "tauri",
@@ -24,7 +24,7 @@
     "@types/react-dom": "^19.1.0",
     "@vitejs/plugin-react": "^4.5.0",
     "typescript": "^5.8.3",
-    "vite": "^6.3.5",
+    "vite": "^6.4.6",
     "@playwright/test": "^1.52.0",
     "@axe-core/playwright": "^4.10.2"
   }
